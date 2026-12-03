@@ -1,62 +1,62 @@
 # QueryDeck
 
-Client SQL desktop **natif, rapide et gratuit** (100 % Rust + [GPUI](https://www.gpui.rs/)), pensé comme une alternative légère à DataGrip sans abonnement ni lourdeur JVM/Electron.
+A **fast, native, free SQL desktop client** built in **100% Rust + [GPUI](https://www.gpui.rs/)** — designed as a lightweight alternative to DataGrip with no subscription and no JVM/Electron overhead.
 
-## Téléchargement
+## Download
 
-Les exécutables Windows prêts à l'emploi (`QueryDeck-windows-x64.exe`) sont publiés automatiquement dans l'onglet **[Releases](../../releases/latest)**.
+Pre-built Windows binaries (`QueryDeck-windows-x64.exe` and `.zip`) are published automatically on the **[Releases](https://github.com/AlexandreBazeaud/QueryDeck/releases/latest)** page.
 
-> **Compatible VDI sans GPU :** sous Windows sans carte graphique dédiée, GPUI bascule automatiquement sur le moteur logiciel DirectX 11 (WARP) intégré à Windows.
+> **VDI / No-GPU friendly:** On Windows machines without a dedicated GPU, GPUI automatically falls back to Windows' built-in DirectX 11 software renderer (WARP).
 
-## Fonctionnalités actuelles
+## Features
 
-* **Moteur MariaDB / MySQL natif** (`sqlx` async, pool optimisé avec `test_before_acquire`).
-* **Connexions sauvegardées par groupes** : dossiers repliables, badges d'environnement (`Local`, `Dev`, `Staging`, `Prod`), et **mots de passe chiffrés** dans le Gestionnaire d'identifiants Windows (`keyring` — jamais en clair sur le disque).
-* **Tunnel SSH intégré** : ouverture automatique d'un tunnel OpenSSH sans fenêtre console (`-i` clé privée, `~/.ssh/config`, `ssh-agent` Windows).
-* **Explorateur de schéma rapide** : tables repliables (`▸`/`▾`) + filtre instantané.
-* **Multi-onglets SQL & annulation réelle** : éditeur de code `gpui-component`, bouton **Stop (`KILL QUERY`)** qui annule vraiment la requête côté serveur.
-* **Grille de résultats virtualisée GPU (`uniform_list`)** :
-  * Lignes compactes (`26 px`), largeurs adaptées aux types SQL, scroll vertical (molette) + horizontal (`Shift + Molette` ou barre du bas).
-  * Pagination serveur (`◀` / `▶`) et tri au clic sur colonne.
-  * **Édition inline par double-clic** (sur les tables et requêtes `SELECT ... WHERE` avec clé primaire), **aperçu `Voir SQL`** avant commit, et **journalisation automatique** de chaque `UPDATE` exécuté dans l'historique.
-  * Inspecteur de cellule avec formatage **JSON** automatique et export **CSV**.
+* **Native MariaDB / MySQL engine** (`sqlx` async connection pool with `test_before_acquire` for reliable remote/tunneled connections).
+* **Saved connections with collapsible groups**: organize profiles into folders, tag environments (`Local`, `Dev`, `Staging`, `Prod`), and store passwords securely in the **Windows Credential Manager** (`keyring` — never written in plaintext).
+* **Built-in SSH tunneling**: opens an OpenSSH tunnel automatically in the background without a console window (supports private keys, `~/.ssh/config`, and Windows `ssh-agent`).
+* **Fast schema explorer**: collapsible tables (`▸`/`▾`) with instant search filtering.
+* **Multi-tab SQL editor & real query cancellation**: `gpui-component` code editor + **Stop (`KILL QUERY`)** to cancel running queries server-side.
+* **GPU-virtualized results grid (`uniform_list`)**:
+  * Compact single-line rows (`26 px`), smart SQL type-based column widths, vertical wheel scroll + horizontal scroll (`Shift + Wheel` or scrollbar).
+  * Server-side pagination (`◀` / `▶`) and column sorting.
+  * **Inline cell editing** (double-click on any table or filtered `SELECT ... WHERE` query with a primary key), **`Voir SQL` preview** before committing, and **automatic history logging** of every executed `UPDATE`.
+  * Cell inspector with automatic **JSON pretty-printing** and **CSV** clipboard export.
 
-## Raccourcis clavier
+## Keyboard Shortcuts
 
-| Raccourci | Action |
+| Shortcut | Action |
 | :--- | :--- |
-| `Ctrl+Enter` | Exécuter la requête SQL active |
-| `Ctrl+T` | Nouvel onglet SQL |
-| `Ctrl+W` | Fermer l'onglet actif |
-| `Shift + Molette` | Défilement horizontal dans la grille |
-| `Double-clic` sur cellule | Éditer la cellule inline |
-| `Échap` | Annuler l'édition inline en cours |
+| `Ctrl+Enter` | Execute active SQL query |
+| `Ctrl+T` | New SQL tab |
+| `Ctrl+W` | Close active tab |
+| `Shift + Wheel` | Horizontal scroll in results grid |
+| `Double-click` on cell | Edit cell inline |
+| `Escape` | Cancel inline edit |
 
 ## Architecture
 
 ```text
 crates/
-├── core/      # Moteur DB pur Rust (drivers, tunnel SSH, keyring, historique)
-└── ui-gpui/   # Interface Desktop native GPU (gpui-kit 0.12)
+├── core/      # Pure Rust DB engine (drivers, SSH tunnel, keyring storage, history)
+└── ui-gpui/   # Native GPU desktop UI (gpui-kit 0.12)
 ```
 
-## Développement local
+## Local Development
 
-Prérequis : Rust `stable` (`x86_64-pc-windows-msvc`) + Visual Studio Build Tools C++.
+Prerequisites: Rust `stable` (`x86_64-pc-windows-msvc`) + Visual Studio C++ Build Tools.
 
 ```powershell
-# Lancer en dev (dépendances GPUI optimisées -O2)
+# Run in dev mode (GPUI dependencies compiled with opt-level = 2)
 cargo run -p querydeck-gpui
 
-# Compiler l'exécutable release autonome
+# Build standalone release binary
 cargo build --release -p querydeck-gpui
 ```
 
-### Publier une nouvelle release
+### Publishing a Release
 
 ```powershell
 git tag v0.1.0
 git push origin v0.1.0
 ```
 
-Le workflow [release.yml](.github/workflows/release.yml) compile et publie automatiquement `QueryDeck-windows-x64.exe` et `QueryDeck-windows-x64.zip` dans GitHub Releases.
+The GitHub Actions workflow [release.yml](.github/workflows/release.yml) automatically compiles and attaches `QueryDeck-windows-x64.exe` and `QueryDeck-windows-x64.zip` to the GitHub Release.
