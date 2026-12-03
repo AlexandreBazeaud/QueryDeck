@@ -20,6 +20,7 @@ const RED: u32 = 0xf87171;
 pub struct ConnModalState {
     pub editing_id: Option<String>,
     pub has_password: bool,
+    pub engine: DbEngine,
     pub environment: EnvironmentTag,
     pub ssh_enabled: bool,
 
@@ -45,6 +46,7 @@ impl ConnModalState {
         Self {
             editing_id: None,
             has_password: false,
+            engine: DbEngine::MariaDb,
             environment: EnvironmentTag::Local,
             ssh_enabled: false,
             name: cx.new(|cx| InputState::new(window, cx).default_value("MariaDB Local")),
@@ -77,6 +79,7 @@ impl ConnModalState {
         Self {
             editing_id: Some(cfg.id.clone()),
             has_password: cfg.has_password,
+            engine: cfg.engine,
             environment: cfg.environment.clone(),
             ssh_enabled: ssh.map(|s| s.enabled).unwrap_or(false),
             name: cx.new(|cx| InputState::new(window, cx).default_value(cfg.name.clone())),
@@ -130,16 +133,22 @@ impl ConnModalState {
     }
 
     pub fn to_config(&self, cx: &App) -> Result<ConnectionConfig, String> {
-        let port: u16 = self
-            .port
-            .read(cx)
-            .value()
-            .trim()
-            .parse()
-            .map_err(|_| "Port MariaDB invalide".to_string())?;
+        let is_sqlite = self.engine == DbEngine::Sqlite;
+        let port: u16 = if is_sqlite {
+            0
+        } else {
+            self.port
+                .read(cx)
+                .value()
+                .trim()
+                .parse()
+                .map_err(|_| "Port invalide".to_string())?
+        };
 
         let raw_pwd = self.password.read(cx).value().to_string();
-        let password = if self.editing_id.is_some() {
+        let password = if is_sqlite {
+            None
+        } else if self.editing_id.is_some() {
             if raw_pwd.is_empty() {
                 None
             } else {
@@ -152,7 +161,7 @@ impl ConnModalState {
         };
 
         let db_val = self.database.read(cx).value().trim().to_string();
-        let ssh_tunnel = if self.ssh_enabled {
+        let ssh_tunnel = if !is_sqlite && self.ssh_enabled {
             let ssh_port: u16 = self
                 .ssh_port
                 .read(cx)
@@ -186,10 +195,18 @@ impl ConnModalState {
             } else {
                 Some(group_val)
             },
-            engine: DbEngine::MariaDb,
-            host: self.host.read(cx).value().trim().to_string(),
+            engine: self.engine,
+            host: if is_sqlite {
+                String::new()
+            } else {
+                self.host.read(cx).value().trim().to_string()
+            },
             port,
-            username: self.username.read(cx).value().trim().to_string(),
+            username: if is_sqlite {
+                String::new()
+            } else {
+                self.username.read(cx).value().trim().to_string()
+            },
             password,
             has_password: self.has_password,
             database: if db_val.is_empty() {
@@ -207,6 +224,7 @@ pub fn render_conn_modal<V: 'static>(
     modal: &ConnModalState,
     cx: &mut Context<V>,
     on_close: impl Fn(&mut V, &mut Context<V>) + 'static,
+    on_set_engine: impl Fn(&mut V, DbEngine, &mut Window, &mut Context<V>) + Clone + 'static,
     on_set_env: impl Fn(&mut V, EnvironmentTag, &mut Context<V>) + Clone + 'static,
     on_toggle_ssh: impl Fn(&mut V, &mut Context<V>) + 'static,
     on_test: impl Fn(&mut V, &mut Context<V>) + 'static,
@@ -215,8 +233,15 @@ pub fn render_conn_modal<V: 'static>(
     let title = if modal.editing_id.is_some() {
         "Modifier la connexion"
     } else {
-        "Nouvelle connexion MariaDB"
+        "Nouvelle connexion"
     };
+
+    let engines = [
+        ("MariaDB / MySQL", DbEngine::MariaDb),
+        ("PostgreSQL", DbEngine::Postgres),
+        ("SQLite", DbEngine::Sqlite),
+        ("SQL Server", DbEngine::SqlServer),
+    ];
 
     let envs = [
         ("Local", EnvironmentTag::Local),
@@ -225,6 +250,7 @@ pub fn render_conn_modal<V: 'static>(
         ("Prod", EnvironmentTag::Prod),
     ];
 
+    let is_sqlite = modal.engine == DbEngine::Sqlite;
     let on_save_only = on_save.clone();
     let on_save_connect = on_save;
 
@@ -277,6 +303,33 @@ pub fn render_conn_modal<V: 'static>(
                         .flex()
                         .flex_col()
                         .gap_3()
+                        // Engine selector
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(field_label("Moteur SGBD"))
+                                .child(div().flex().flex_wrap().gap_1p5().children(
+                                    engines.into_iter().enumerate().map(|(i, (lbl, eng))| {
+                                        let active = modal.engine == eng;
+                                        let cb = on_set_engine.clone();
+                                        div()
+                                            .id(("eng-btn", i))
+                                            .px_2p5()
+                                            .py_1()
+                                            .rounded_sm()
+                                            .cursor_pointer()
+                                            .text_xs()
+                                            .bg(rgb(if active { SKY } else { BG_HOVER }))
+                                            .text_color(rgb(if active { BG_APP } else { TEXT_SUB }))
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                cb(this, eng, window, cx);
+                                            }))
+                                            .child(lbl)
+                                    }),
+                                )),
+                        )
                         // Name + Group
                         .child(
                             div()
@@ -333,153 +386,164 @@ pub fn render_conn_modal<V: 'static>(
                                     )),
                                 ),
                         )
-                        // Host + Port
-                        .child(
-                            div()
-                                .flex()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .flex()
-                                        .flex_col()
-                                        .gap_1()
-                                        .child(field_label("Hôte MariaDB"))
-                                        .child(Input::new(&modal.host).small()),
-                                )
-                                .child(
-                                    div()
-                                        .w(px(100.))
-                                        .flex()
-                                        .flex_col()
-                                        .gap_1()
-                                        .child(field_label("Port"))
-                                        .child(Input::new(&modal.port).small()),
-                                ),
-                        )
-                        // User + Password
-                        .child(
-                            div()
-                                .flex()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .flex()
-                                        .flex_col()
-                                        .gap_1()
-                                        .child(field_label("Utilisateur"))
-                                        .child(Input::new(&modal.username).small()),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .flex()
-                                        .flex_col()
-                                        .gap_1()
-                                        .child(field_label("Mot de passe (keyring Windows)"))
-                                        .child(Input::new(&modal.password).small()),
-                                ),
-                        )
-                        // Database
+                        // Host + Port (hidden for SQLite)
+                        .when(!is_sqlite, |el| {
+                            el.child(
+                                div()
+                                    .flex()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_1()
+                                            .child(field_label("Hôte"))
+                                            .child(Input::new(&modal.host).small()),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(100.))
+                                            .flex()
+                                            .flex_col()
+                                            .gap_1()
+                                            .child(field_label("Port"))
+                                            .child(Input::new(&modal.port).small()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_1()
+                                            .child(field_label("Utilisateur"))
+                                            .child(Input::new(&modal.username).small()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_1()
+                                            .child(field_label("Mot de passe (keyring Windows)"))
+                                            .child(Input::new(&modal.password).small()),
+                                    ),
+                            )
+                        })
+                        // Database or SQLite file path
                         .child(
                             div()
                                 .flex()
                                 .flex_col()
                                 .gap_1()
-                                .child(field_label("Base par défaut (optionnel)"))
+                                .child(field_label(if is_sqlite {
+                                    "Chemin du fichier SQLite (ex: C:\\data\\app.db)"
+                                } else {
+                                    "Base par défaut (optionnel)"
+                                }))
                                 .child(Input::new(&modal.database).small()),
                         )
-                        // SSH Tunnel Section
-                        .child(
-                            div()
-                                .mt_1()
-                                .p_3()
-                                .rounded_md()
-                                .bg(rgb(BG_APP))
-                                .border_1()
-                                .border_color(rgb(if modal.ssh_enabled { SKY } else { BORDER }))
-                                .flex()
-                                .flex_col()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(rgb(if modal.ssh_enabled {
-                                                    SKY
-                                                } else {
-                                                    TEXT_SUB
-                                                }))
-                                                .child("Tunnel SSH (OpenSSH)"),
-                                        )
-                                        .child(
-                                            Button::new("btn-toggle-ssh")
-                                                .small()
-                                                .label(if modal.ssh_enabled {
-                                                    "Activé ✓"
-                                                } else {
-                                                    "Activer"
-                                                })
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    on_toggle_ssh(this, cx);
-                                                })),
-                                        ),
-                                )
-                                .when(modal.ssh_enabled, |el| {
-                                    el.child(
-                                        div()
-                                            .flex()
-                                            .gap_2()
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .flex()
-                                                    .flex_col()
-                                                    .gap_1()
-                                                    .child(field_label("Hôte SSH"))
-                                                    .child(Input::new(&modal.ssh_host).small()),
-                                            )
-                                            .child(
-                                                div()
-                                                    .w(px(90.))
-                                                    .flex()
-                                                    .flex_col()
-                                                    .gap_1()
-                                                    .child(field_label("Port SSH"))
-                                                    .child(Input::new(&modal.ssh_port).small()),
-                                            ),
-                                    )
+                        // SSH Tunnel Section (hidden for SQLite)
+                        .when(!is_sqlite, |el| {
+                            el.child(
+                                div()
+                                    .mt_1()
+                                    .p_3()
+                                    .rounded_md()
+                                    .bg(rgb(BG_APP))
+                                    .border_1()
+                                    .border_color(rgb(if modal.ssh_enabled { SKY } else { BORDER }))
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2()
                                     .child(
                                         div()
                                             .flex()
-                                            .gap_2()
+                                            .items_center()
+                                            .justify_between()
                                             .child(
                                                 div()
-                                                    .flex_1()
-                                                    .flex()
-                                                    .flex_col()
-                                                    .gap_1()
-                                                    .child(field_label("Utilisateur SSH"))
-                                                    .child(Input::new(&modal.ssh_username).small()),
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(if modal.ssh_enabled {
+                                                        SKY
+                                                    } else {
+                                                        TEXT_SUB
+                                                    }))
+                                                    .child("Tunnel SSH (OpenSSH)"),
                                             )
                                             .child(
-                                                div()
-                                                    .flex_1()
-                                                    .flex()
-                                                    .flex_col()
-                                                    .gap_1()
-                                                    .child(field_label("Clé privée (optionnel)"))
-                                                    .child(Input::new(&modal.ssh_key).small()),
+                                                Button::new("btn-toggle-ssh")
+                                                    .small()
+                                                    .label(if modal.ssh_enabled {
+                                                        "Activé ✓"
+                                                    } else {
+                                                        "Activer"
+                                                    })
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        on_toggle_ssh(this, cx);
+                                                    })),
                                             ),
                                     )
-                                }),
-                        )
+                                    .when(modal.ssh_enabled, |el| {
+                                        el.child(
+                                            div()
+                                                .flex()
+                                                .gap_2()
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap_1()
+                                                        .child(field_label("Hôte SSH"))
+                                                        .child(Input::new(&modal.ssh_host).small()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .w(px(90.))
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap_1()
+                                                        .child(field_label("Port SSH"))
+                                                        .child(Input::new(&modal.ssh_port).small()),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .gap_2()
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap_1()
+                                                        .child(field_label("Utilisateur SSH"))
+                                                        .child(
+                                                            Input::new(&modal.ssh_username).small(),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap_1()
+                                                        .child(field_label(
+                                                            "Clé privée (optionnel)",
+                                                        ))
+                                                        .child(Input::new(&modal.ssh_key).small()),
+                                                ),
+                                        )
+                                    }),
+                            )
+                        })
                         // Test result banner
                         .children(modal.test_result.as_ref().map(|res| {
                             let (ok, msg) = match res {

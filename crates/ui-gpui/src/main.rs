@@ -15,11 +15,10 @@ use gpui_kit::component::theme::{Theme, ThemeMode};
 use gpui_kit::component::Sizable as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use querydeck_core::driver::mariadb::MariaDbDriver;
-use querydeck_core::driver::DatabaseDriver;
+use querydeck_core::driver::{self, DatabaseDriver};
 use querydeck_core::{
-    history, storage, CellUpdateRequest, CellValue, ConnectionConfig, DatabaseMeta, EnvironmentTag,
-    QueryHistoryEntry, QueryResult, SchemaTree, ServerInfo, TablePageResult,
+    history, storage, CellUpdateRequest, CellValue, ConnectionConfig, DatabaseMeta, DbEngine,
+    EnvironmentTag, QueryHistoryEntry, QueryResult, SchemaTree, ServerInfo, TablePageResult,
 };
 use uuid::Uuid;
 
@@ -109,7 +108,8 @@ struct QueryDeckGpui {
     schema: Option<SchemaTree>,
     expanded_tables: HashSet<String>,
     collapsed_groups: HashSet<String>,
-    connecting: bool,
+    connecting_id: Option<String>,
+    connecting_name: Option<String>,
     global_error: Option<String>,
 
     tabs: Vec<QueryTab>,
@@ -119,6 +119,8 @@ struct QueryDeckGpui {
     show_history: bool,
     show_editor: bool,
     show_pending_sql: bool,
+    editor_height: f32,
+    resizing_editor: Option<(f32, f32)>,
     history_entries: Vec<QueryHistoryEntry>,
     toast: Option<String>,
     conn_modal: Option<ConnModalState>,
@@ -172,7 +174,8 @@ impl QueryDeckGpui {
             schema: None,
             expanded_tables: HashSet::new(),
             collapsed_groups: HashSet::new(),
-            connecting: false,
+            connecting_id: None,
+            connecting_name: None,
             global_error: None,
             tabs: vec![QueryTab::new("Requête 1", initial_sql)],
             active_tab_idx: 0,
@@ -180,6 +183,8 @@ impl QueryDeckGpui {
             show_history: false,
             show_editor: true,
             show_pending_sql: false,
+            editor_height: 220.0,
+            resizing_editor: None,
             history_entries,
             toast: None,
             conn_modal: None,
@@ -442,12 +447,14 @@ impl QueryDeckGpui {
         cx.spawn(async move |this, cx| {
             let res = rt
                 .spawn(async move {
-                    let drv = MariaDbDriver::connect(&cfg)
-                        .await
-                        .map_err(|e| e.to_string())?;
+                    let drv = driver::connect(&cfg).await.map_err(|e| e.to_string())?;
                     let info = drv.server_info().await.map_err(|e| e.to_string())?;
                     drv.close().await;
-                    Ok::<_, String>(format!("Connexion OK — MariaDB {}", info.version))
+                    Ok::<_, String>(format!(
+                        "Connexion OK — {} {}",
+                        info.engine.display_name(),
+                        info.version
+                    ))
                 })
                 .await
                 .unwrap_or_else(|e| Err(e.to_string()));
@@ -576,29 +583,26 @@ impl QueryDeckGpui {
     }
 
     fn connect_saved(&mut self, conn: ConnectionConfig, cx: &mut Context<Self>) {
-        self.connecting = true;
+        if self.connecting_id.as_deref() == Some(conn.id.as_str()) {
+            return;
+        }
+        self.connecting_id = Some(conn.id.clone());
+        self.connecting_name = Some(conn.name.clone());
         self.global_error = None;
         cx.notify();
 
-        if let Some(old) = self.driver.take() {
-            let rt = self.rt.clone();
-            rt.spawn(async move {
-                old.close().await;
-            });
-        }
-
         let rt = self.rt.clone();
         let conn_clone = conn.clone();
+        let target_id = conn.id.clone();
 
         cx.spawn(async move |this, cx| {
             let outcome = rt
                 .spawn(async move {
                     let full_cfg = storage::get_connection_with_secret(&conn_clone.id)
                         .map_err(|e| e.to_string())?;
-                    let drv = MariaDbDriver::connect(&full_cfg)
+                    let drv = driver::connect(&full_cfg)
                         .await
                         .map_err(|e| e.to_string())?;
-                    let drv: Arc<dyn DatabaseDriver> = Arc::new(drv);
                     let info = drv.server_info().await.map_err(|e| e.to_string())?;
                     let dbs = drv.list_databases().await.unwrap_or_default();
                     Ok::<_, String>((drv, info, dbs))
@@ -607,16 +611,32 @@ impl QueryDeckGpui {
                 .unwrap_or_else(|e| Err(e.to_string()));
 
             let _ = this.update(cx, |app, cx| {
-                app.connecting = false;
+                // Ignore stale results if user clicked another connection in the meantime
+                if app.connecting_id.as_deref() != Some(target_id.as_str()) {
+                    if let Ok((drv, _, _)) = outcome {
+                        app.rt.spawn(async move {
+                            drv.close().await;
+                        });
+                    }
+                    return;
+                }
+
+                app.connecting_id = None;
+                app.connecting_name = None;
+
                 match outcome {
                     Ok((drv, info, dbs)) => {
+                        if let Some(old) = app.driver.replace(drv) {
+                            app.rt.spawn(async move {
+                                old.close().await;
+                            });
+                        }
                         let target_db = info
                             .current_database
                             .clone()
                             .or_else(|| conn.database.clone())
                             .or_else(|| dbs.first().map(|d| d.name.clone()))
                             .unwrap_or_default();
-                        app.driver = Some(drv);
                         app.active_connection = Some(conn);
                         app.server_info = Some(info);
                         app.databases = dbs;
@@ -624,7 +644,12 @@ impl QueryDeckGpui {
                             app.select_database(target_db, cx);
                         }
                     }
-                    Err(e) => app.global_error = Some(e),
+                    Err(e) => {
+                        app.global_error = Some(format!(
+                            "Échec de connexion à « {} » : {e}",
+                            conn.name
+                        ));
+                    }
                 }
                 cx.notify();
             });
@@ -645,6 +670,51 @@ impl QueryDeckGpui {
         self.schema = None;
         self.expanded_tables.clear();
         cx.notify();
+    }
+
+    fn refresh_schema_and_databases(&mut self, cx: &mut Context<Self>) {
+        let Some(drv) = self.driver.clone() else {
+            return;
+        };
+        let active_db = self.active_database.clone();
+        let rt = self.rt.clone();
+
+        cx.spawn(async move |this, cx| {
+            let active_db_task = active_db.clone();
+            let res = rt
+                .spawn(async move {
+                    let dbs = drv.list_databases().await.map_err(|e| e.to_string())?;
+                    let tree = if !active_db_task.is_empty() {
+                        Some(
+                            drv.get_schema_tree(&active_db_task)
+                                .await
+                                .map_err(|e| e.to_string())?,
+                        )
+                    } else {
+                        None
+                    };
+                    Ok::<_, String>((dbs, tree))
+                })
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()));
+
+            let _ = this.update(cx, |app, cx| {
+                match res {
+                    Ok((dbs, tree)) => {
+                        app.databases = dbs;
+                        if app.active_database == active_db {
+                            if let Some(t) = tree {
+                                app.schema = Some(t);
+                            }
+                        }
+                        app.toast = Some("Schéma actualisé".into());
+                    }
+                    Err(e) => app.global_error = Some(e),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn select_database(&mut self, db: String, cx: &mut Context<Self>) {
@@ -766,6 +836,14 @@ impl QueryDeckGpui {
                             t.edit_target = detected;
                             t.result = Some(r);
                             t.error = None;
+                            let upper = sql_for_detect.trim_start().to_ascii_uppercase();
+                            if upper.starts_with("CREATE")
+                                || upper.starts_with("DROP")
+                                || upper.starts_with("ALTER")
+                                || upper.starts_with("RENAME")
+                            {
+                                app.refresh_schema_and_databases(cx);
+                            }
                         }
                         Err(e) => t.error = Some(e),
                     }
@@ -809,14 +887,12 @@ impl QueryDeckGpui {
         tab.loading = true;
         tab.error = None;
 
-        let order_sql = match &order_col {
-            Some(c) => format!(" ORDER BY `{c}` {}", if order_asc { "ASC" } else { "DESC" }),
-            None => String::new(),
-        };
-        let sql = format!(
-            "SELECT * FROM `{database}`.`{table}`{order_sql} LIMIT {page_size} OFFSET {};",
-            page * page_size
-        );
+        let engine = self
+            .active_connection
+            .as_ref()
+            .map(|c| c.engine)
+            .unwrap_or(DbEngine::MariaDb);
+        let sql = format_select_preview(engine, &database, &table, page_size, page * page_size, order_col.as_deref(), order_asc);
         tab.sql = sql.clone();
         if tab_idx == self.active_tab_idx {
             self.load_active_tab_into_editor(window, cx);
@@ -941,11 +1017,15 @@ impl QueryDeckGpui {
                                         .bg(rgba(0x10b98126))
                                         .text_xs()
                                         .text_color(rgb(EMERALD))
-                                        .child(format!("MariaDB {}", info.version)),
+                                        .child(format!(
+                                            "{} {}",
+                                            info.engine.display_name(),
+                                            info.version
+                                        )),
                                 )
                         },
                     ))
-                    .when(!is_connected, |el| {
+                    .when(!is_connected && self.connecting_name.is_none(), |el| {
                         el.child(
                             div()
                                 .px_2()
@@ -953,14 +1033,22 @@ impl QueryDeckGpui {
                                 .rounded_sm()
                                 .bg(rgb(BG_HOVER))
                                 .text_xs()
-                                .text_color(rgb(if self.connecting { SKY } else { TEXT_SUB }))
-                                .child(if self.connecting {
-                                    "Connexion…"
-                                } else {
-                                    "Déconnecté"
-                                }),
+                                .text_color(rgb(TEXT_SUB))
+                                .child("Déconnecté"),
                         )
-                    }),
+                    })
+                    .children(self.connecting_name.as_ref().map(|name| {
+                        div()
+                            .px_2()
+                            .py_0p5()
+                            .rounded_sm()
+                            .bg(rgba(0xf59e0b2a))
+                            .border_1()
+                            .border_color(rgb(AMBER))
+                            .text_xs()
+                            .text_color(rgb(AMBER))
+                            .child(format!("⏳ Connexion à {name}…"))
+                    })),
             )
             .child(
                 div()
@@ -1038,6 +1126,7 @@ impl QueryDeckGpui {
             .as_ref()
             .map(|a| a.id == conn.id)
             .unwrap_or(false);
+        let is_connecting = self.connecting_id.as_deref() == Some(conn.id.as_str());
         let has_ssh = conn
             .ssh_tunnel
             .as_ref()
@@ -1053,13 +1142,17 @@ impl QueryDeckGpui {
             .py_1()
             .rounded_md()
             .cursor_pointer()
-            .bg(if is_active {
+            .bg(if is_connecting {
+                rgba(0xf59e0b22)
+            } else if is_active {
                 rgba(0x0ea5e922)
             } else {
                 rgba(0x00000000)
             })
             .border_1()
-            .border_color(if is_active {
+            .border_color(if is_connecting {
+                rgb(AMBER)
+            } else if is_active {
                 rgb(SKY)
             } else {
                 rgb(BG_PANEL)
@@ -1082,7 +1175,22 @@ impl QueryDeckGpui {
                                 div()
                                     .size(px(7.))
                                     .rounded_full()
-                                    .bg(rgb(if is_active { EMERALD } else { TEXT_MUTED })),
+                                    .bg(rgb(if is_connecting {
+                                        AMBER
+                                    } else if is_active {
+                                        EMERALD
+                                    } else {
+                                        TEXT_MUTED
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .px_1()
+                                    .rounded_sm()
+                                    .bg(rgb(BG_HOVER))
+                                    .text_xs()
+                                    .text_color(rgb(TEXT_SUB))
+                                    .child(conn.engine.short_tag()),
                             )
                             .child(
                                 div()
@@ -1091,6 +1199,17 @@ impl QueryDeckGpui {
                                     .text_color(rgb(TEXT_MAIN))
                                     .child(conn.name.clone()),
                             )
+                            .when(is_connecting, |el| {
+                                el.child(
+                                    div()
+                                        .px_1()
+                                        .rounded_sm()
+                                        .bg(rgba(0xf59e0b2a))
+                                        .text_xs()
+                                        .text_color(rgb(AMBER))
+                                        .child("…"),
+                                )
+                            })
                             .when(has_ssh, |el| {
                                 el.child(
                                     div()
@@ -1143,7 +1262,13 @@ impl QueryDeckGpui {
                     .pl_4()
                     .text_xs()
                     .text_color(rgb(TEXT_MUTED))
-                    .child(format!("{}@{}:{}", conn.username, conn.host, conn.port)),
+                    .child(if conn.engine == DbEngine::Sqlite {
+                        conn.database
+                            .clone()
+                            .unwrap_or_else(|| conn.host.clone())
+                    } else {
+                        format!("{}@{}:{}", conn.username, conn.host, conn.port)
+                    }),
             )
             .into_any_element()
     }
@@ -1333,12 +1458,28 @@ impl QueryDeckGpui {
                     .gap_1p5()
                     .child(
                         div()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(TEXT_MUTED))
-                            .child(match &self.schema {
-                                Some(s) => format!("TABLES ({})", s.tables.len()),
-                                None => "TABLES".into(),
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(TEXT_MUTED))
+                                    .child(match &self.schema {
+                                        Some(s) => format!("TABLES ({})", s.tables.len()),
+                                        None => "TABLES".into(),
+                                    }),
+                            )
+                            .when(self.driver.is_some(), |el| {
+                                el.child(
+                                    Button::new("btn-refresh-schema")
+                                        .small()
+                                        .label("↻")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.refresh_schema_and_databases(cx);
+                                        })),
+                                )
                             }),
                     )
                     .child(Input::new(&self.table_filter_state).small())
@@ -2300,13 +2441,23 @@ impl QueryDeckGpui {
 impl Render for QueryDeckGpui {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let active_tab = &self.tabs[self.active_tab_idx];
-        let status_left = if active_tab.loading {
+        let status_left = if let Some(name) = &self.connecting_name {
+            format!("Connexion à {name}…")
+        } else if active_tab.loading {
             "Exécution en cours…".to_string()
         } else if let Some(res) = &active_tab.result {
             format!("{} ligne(s) · {} ms", res.rows.len(), res.elapsed_ms)
         } else {
             "Prêt".to_string()
         };
+
+        let has_table_results = active_tab
+            .result
+            .as_ref()
+            .map(|r| !r.columns.is_empty())
+            .unwrap_or(false)
+            || active_tab.loading;
+        let editor_full_height = !has_table_results;
 
         div()
             .relative()
@@ -2316,6 +2467,21 @@ impl Render for QueryDeckGpui {
             .bg(rgb(BG_APP))
             .text_color(rgb(TEXT_MAIN))
             .track_focus(&self.focus_handle)
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                if let Some((start_y, start_h)) = this.resizing_editor {
+                    let dy: f32 = (ev.position.y - px(start_y)).into();
+                    this.editor_height = (start_h + dy).clamp(80.0, 680.0);
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.resizing_editor.take().is_some() {
+                        cx.notify();
+                    }
+                }),
+            )
             .on_action(cx.listener(|this, _: &RunQuery, _, cx| {
                 this.run_active_query(cx);
             }))
@@ -2436,15 +2602,17 @@ impl Render for QueryDeckGpui {
                                         ),
                                     )
                             }))
-                            // Code Editor (compact 130px, collapsible)
-                            .when(self.show_editor, |el| {
+                            // Code Editor: full height when no SELECT table results; draggable split otherwise
+                            .when(self.show_editor || editor_full_height, |el| {
                                 el.child(
                                     div()
-                                        .h(px(130.))
                                         .w_full()
-                                        .flex_shrink_0()
                                         .border_b_1()
                                         .border_color(rgb(BORDER))
+                                        .when(editor_full_height, |d| d.flex_1().min_h(px(140.)))
+                                        .when(!editor_full_height, |d| {
+                                            d.h(px(self.editor_height)).flex_shrink_0()
+                                        })
                                         .child(
                                             Editor::new(&self.editor_state)
                                                 .h_full()
@@ -2452,8 +2620,64 @@ impl Render for QueryDeckGpui {
                                         ),
                                 )
                             })
-                            // Results
-                            .child(self.render_results(cx)),
+                            // Draggable resize handle between Editor and Results
+                            .when(self.show_editor && !editor_full_height, |el| {
+                                let is_dragging = self.resizing_editor.is_some();
+                                el.child(
+                                    div()
+                                        .id("editor-resize-handle")
+                                        .h(px(6.))
+                                        .w_full()
+                                        .flex_shrink_0()
+                                        .cursor_row_resize()
+                                        .bg(if is_dragging {
+                                            rgb(SKY)
+                                        } else {
+                                            rgb(BG_HEADER)
+                                        })
+                                        .hover(|s| s.bg(rgb(SKY)))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                                                let y: f32 = ev.position.y.into();
+                                                this.resizing_editor = Some((y, this.editor_height));
+                                                cx.notify();
+                                            }),
+                                        ),
+                                )
+                            })
+                            // Results (compact banner when DML/DDL/error with no table, full flex_1 when table)
+                            .when(has_table_results, |el| el.child(self.render_results(cx)))
+                            .when(!has_table_results, |el| {
+                                let tab = &self.tabs[self.active_tab_idx];
+                                el.children(tab.error.clone().map(|err| {
+                                    div()
+                                        .max_h(px(140.))
+                                        .id("dml-err")
+                                        .overflow_y_scroll()
+                                        .p_3()
+                                        .bg(rgba(0x7f1d1d44))
+                                        .border_t_1()
+                                        .border_color(rgb(RED))
+                                        .text_xs()
+                                        .text_color(rgb(RED))
+                                        .child(err)
+                                }))
+                                .children(tab.result.as_ref().map(|r| {
+                                    div()
+                                        .px_3()
+                                        .py_2()
+                                        .bg(rgba(0x10b9811a))
+                                        .border_t_1()
+                                        .border_color(rgb(BORDER))
+                                        .text_xs()
+                                        .text_color(rgb(EMERALD))
+                                        .child(format!(
+                                            "Requête exécutée avec succès — {} ligne(s) affectée(s) ({} ms).",
+                                            r.rows_affected, r.elapsed_ms
+                                        ))
+                                }))
+                            }),
                     )
                     .when(self.show_history, |el| el.child(self.render_history(cx))),
             )
@@ -2492,6 +2716,18 @@ impl Render for QueryDeckGpui {
                         this.conn_modal = None;
                         cx.notify();
                     },
+                    |this, eng, window, cx| {
+                        if let Some(m) = &mut this.conn_modal {
+                            m.engine = eng;
+                            let def_port = eng.default_port();
+                            if def_port > 0 {
+                                m.port.update(cx, |input, cx| {
+                                    input.set_value(def_port.to_string(), window, cx);
+                                });
+                            }
+                        }
+                        cx.notify();
+                    },
                     |this, env, cx| {
                         if let Some(m) = &mut this.conn_modal {
                             m.environment = env;
@@ -2508,6 +2744,48 @@ impl Render for QueryDeckGpui {
                     |this, connect_now, cx| this.save_modal_connection(connect_now, cx),
                 )
             }))
+    }
+}
+
+fn format_select_preview(
+    engine: DbEngine,
+    database: &str,
+    table: &str,
+    limit: usize,
+    offset: usize,
+    order_col: Option<&str>,
+    order_asc: bool,
+) -> String {
+    let dir = if order_asc { "ASC" } else { "DESC" };
+    match engine {
+        DbEngine::MariaDb => {
+            let ord = order_col
+                .map(|c| format!(" ORDER BY `{c}` {dir}"))
+                .unwrap_or_default();
+            format!("SELECT * FROM `{database}`.`{table}`{ord} LIMIT {limit} OFFSET {offset};")
+        }
+        DbEngine::Postgres => {
+            let ord = order_col
+                .map(|c| format!(" ORDER BY \"{c}\" {dir}"))
+                .unwrap_or_default();
+            format!("SELECT * FROM \"{database}\".\"{table}\"{ord} LIMIT {limit} OFFSET {offset};")
+        }
+        DbEngine::Sqlite => {
+            let ord = order_col
+                .map(|c| format!(" ORDER BY \"{c}\" {dir}"))
+                .unwrap_or_default();
+            format!("SELECT * FROM \"{table}\"{ord} LIMIT {limit} OFFSET {offset};")
+        }
+        DbEngine::SqlServer => {
+            let ord = order_col
+                .map(|c| format!("ORDER BY [{c}] {dir}"))
+                .unwrap_or_else(|| "ORDER BY (SELECT NULL)".into());
+            let target = match table.split_once('.') {
+                Some((s, t)) => format!("[{database}].[{s}].[{t}]"),
+                None => format!("[{database}].[dbo].[{table}]"),
+            };
+            format!("SELECT * FROM {target} {ord} OFFSET {offset} ROWS FETCH NEXT {limit} ROWS ONLY;")
+        }
     }
 }
 

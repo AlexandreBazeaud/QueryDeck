@@ -15,6 +15,6 @@ uuid.workspace = true
 chrono.workspace = true
 tracing.workspace = true
 sqlx.workspace = true
+tiberius.workspace = true
 keyring.workspace = true
 dirs.workspace = true
-csv.workspace = true

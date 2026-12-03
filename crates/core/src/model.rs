@@ -1,10 +1,41 @@
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum DbEngine {
     MariaDb,
-    // Extensible later: Postgres, Sqlite
+    Postgres,
+    Sqlite,
+    SqlServer,
+}
+
+impl DbEngine {
+    pub fn display_name(&self) -> &'static str {
+        match self {
+            DbEngine::MariaDb => "MariaDB",
+            DbEngine::Postgres => "PostgreSQL",
+            DbEngine::Sqlite => "SQLite",
+            DbEngine::SqlServer => "SQL Server",
+        }
+    }
+
+    pub fn short_tag(&self) -> &'static str {
+        match self {
+            DbEngine::MariaDb => "MY",
+            DbEngine::Postgres => "PG",
+            DbEngine::Sqlite => "SL",
+            DbEngine::SqlServer => "MS",
+        }
+    }
+
+    pub fn default_port(&self) -> u16 {
+        match self {
+            DbEngine::MariaDb => 3306,
+            DbEngine::Postgres => 5432,
+            DbEngine::Sqlite => 0,
+            DbEngine::SqlServer => 1433,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

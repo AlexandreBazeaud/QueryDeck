@@ -10,7 +10,7 @@ Pre-built Windows binaries (`QueryDeck-windows-x64.exe` and `.zip`) are publishe
 
 ## Features
 
-* **Native MariaDB / MySQL engine** (`sqlx` async connection pool with `test_before_acquire` for reliable remote/tunneled connections).
+* **Multi-DBMS native engines**: **MariaDB / MySQL**, **PostgreSQL**, **SQLite**, and **SQL Server (MSSQL)** (`sqlx` + `tiberius` async drivers with `test_before_acquire` for reliable remote/tunneled connections).
 * **Saved connections with collapsible groups**: organize profiles into folders, tag environments (`Local`, `Dev`, `Staging`, `Prod`), and store passwords securely in the **Windows Credential Manager** (`keyring` — never written in plaintext).
 * **Built-in SSH tunneling**: opens an OpenSSH tunnel automatically in the background without a console window (supports private keys, `~/.ssh/config`, and Windows `ssh-agent`).
 * **Fast schema explorer**: collapsible tables (`▸`/`▾`) with instant search filtering.

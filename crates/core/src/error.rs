@@ -25,6 +25,9 @@ pub enum CoreError {
 
     #[error("SSH tunnel error: {0}")]
     SshTunnel(String),
+
+    #[error("SQL Server error: {0}")]
+    SqlServer(String),
 }
 
 pub type CoreResult<T> = Result<T, CoreError>;

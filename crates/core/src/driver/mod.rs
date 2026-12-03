@@ -1,10 +1,16 @@
 pub mod mariadb;
+pub mod postgres;
+pub mod sqlite;
+pub mod sqlserver;
+
+use std::sync::Arc;
 
 use async_trait::async_trait;
 
 use crate::error::CoreResult;
 use crate::model::{
-    CellUpdateRequest, DatabaseMeta, QueryResult, SchemaTree, ServerInfo, TablePageResult,
+    CellUpdateRequest, ConnectionConfig, DatabaseMeta, DbEngine, QueryResult, SchemaTree,
+    ServerInfo, TablePageResult,
 };
 
 #[async_trait]
@@ -29,4 +35,13 @@ pub trait DatabaseDriver: Send + Sync {
     ) -> CoreResult<TablePageResult>;
     async fn update_cell(&self, req: &CellUpdateRequest) -> CoreResult<u64>;
     async fn close(&self);
+}
+
+pub async fn connect(config: &ConnectionConfig) -> CoreResult<Arc<dyn DatabaseDriver>> {
+    match config.engine {
+        DbEngine::MariaDb => Ok(Arc::new(mariadb::MariaDbDriver::connect(config).await?)),
+        DbEngine::Postgres => Ok(Arc::new(postgres::PostgresDriver::connect(config).await?)),
+        DbEngine::Sqlite => Ok(Arc::new(sqlite::SqliteDriver::connect(config).await?)),
+        DbEngine::SqlServer => Ok(Arc::new(sqlserver::SqlServerDriver::connect(config).await?)),
+    }
 }
