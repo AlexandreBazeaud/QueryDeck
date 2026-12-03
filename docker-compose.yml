@@ -1,0 +1,14 @@
+services:
+  mariadb:
+    image: mariadb:11.4
+    container_name: querydeck-mariadb
+    restart: unless-stopped
+    environment:
+      MARIADB_ROOT_PASSWORD: root
+      MARIADB_DATABASE: querydeck_demo
+      MARIADB_USER: dev
+      MARIADB_PASSWORD: dev
+    ports:
+      - "3307:3306"
+    volumes:
+      - ./docker/init.sql:/docker-entrypoint-initdb.d/init.sql:ro

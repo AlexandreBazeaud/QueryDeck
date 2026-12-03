@@ -1,0 +1,2746 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod conn_modal;
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
+use std::time::Instant;
+
+use conn_modal::{render_conn_modal, ConnModalState};
+use gpui_kit::base::Disableable as _;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Editor, EditorState, Input, InputEvent, InputState};
+use gpui_kit::component::scroll::Scrollbar;
+use gpui_kit::component::theme::{Theme, ThemeMode};
+use gpui_kit::component::Sizable as _;
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use querydeck_core::driver::mariadb::MariaDbDriver;
+use querydeck_core::driver::DatabaseDriver;
+use querydeck_core::{
+    history, storage, CellUpdateRequest, CellValue, ConnectionConfig, DatabaseMeta, EnvironmentTag,
+    QueryHistoryEntry, QueryResult, SchemaTree, ServerInfo, TablePageResult,
+};
+use uuid::Uuid;
+
+actions!(querydeck, [RunQuery, NewTab, CloseTab, CancelEdit]);
+
+// Palette (zinc / sky / emerald / amber / red — identical to Tauri dark theme)
+const BG_APP: u32 = 0x09090b;
+const BG_PANEL: u32 = 0x111114;
+const BG_HEADER: u32 = 0x18181b;
+const BG_HOVER: u32 = 0x27272a;
+const BG_ROW_ALT: u32 = 0x0f0f13;
+const BORDER: u32 = 0x27272a;
+const TEXT_MAIN: u32 = 0xf4f4f5;
+const TEXT_SUB: u32 = 0xa1a1aa;
+const TEXT_MUTED: u32 = 0x71717a;
+const SKY: u32 = 0x38bdf8;
+const EMERALD: u32 = 0x34d399;
+const AMBER: u32 = 0xfcd34d;
+const RED: u32 = 0xf87171;
+
+#[derive(Clone)]
+struct TableContext {
+    database: String,
+    table: String,
+    primary_keys: Vec<String>,
+    total_rows: Option<u64>,
+    page: usize,
+    page_size: usize,
+    order_col: Option<String>,
+    order_asc: bool,
+}
+
+#[derive(Clone)]
+struct EditTarget {
+    database: String,
+    table: String,
+    primary_keys: Vec<String>,
+}
+
+#[derive(Clone)]
+struct PendingEdit {
+    column: String,
+    primary_keys: Vec<(String, CellValue)>,
+    new_value: Option<String>,
+}
+
+struct QueryTab {
+    id: String,
+    title: String,
+    sql: String,
+    result: Option<QueryResult>,
+    error: Option<String>,
+    loading: bool,
+    active_query_id: Option<String>,
+    table_ctx: Option<TableContext>,
+    edit_target: Option<EditTarget>,
+    selected_cell: Option<(usize, usize)>,
+    pending_edits: HashMap<(usize, usize), PendingEdit>,
+}
+
+impl QueryTab {
+    fn new(title: impl Into<String>, sql: impl Into<String>) -> Self {
+        Self {
+            id: Uuid::new_v4().to_string(),
+            title: title.into(),
+            sql: sql.into(),
+            result: None,
+            error: None,
+            loading: false,
+            active_query_id: None,
+            table_ctx: None,
+            edit_target: None,
+            selected_cell: None,
+            pending_edits: HashMap::new(),
+        }
+    }
+}
+
+struct QueryDeckGpui {
+    rt: Arc<tokio::runtime::Runtime>,
+    saved_connections: Vec<ConnectionConfig>,
+    active_connection: Option<ConnectionConfig>,
+    driver: Option<Arc<dyn DatabaseDriver>>,
+    server_info: Option<ServerInfo>,
+    databases: Vec<DatabaseMeta>,
+    active_database: String,
+    schema: Option<SchemaTree>,
+    expanded_tables: HashSet<String>,
+    collapsed_groups: HashSet<String>,
+    connecting: bool,
+    global_error: Option<String>,
+
+    tabs: Vec<QueryTab>,
+    active_tab_idx: usize,
+    tab_counter: usize,
+
+    show_history: bool,
+    show_editor: bool,
+    show_pending_sql: bool,
+    history_entries: Vec<QueryHistoryEntry>,
+    toast: Option<String>,
+    conn_modal: Option<ConnModalState>,
+
+    editor_state: Entity<EditorState>,
+    table_filter_state: Entity<InputState>,
+    inline_input: Entity<InputState>,
+    editing_cell: Option<(usize, usize)>,
+    committing_edits: bool,
+    _subscriptions: Vec<Subscription>,
+    grid_v_scroll: UniformListScrollHandle,
+    grid_h_scroll: ScrollHandle,
+    focus_handle: FocusHandle,
+}
+
+impl QueryDeckGpui {
+    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .expect("failed to build tokio runtime"),
+        );
+
+        let initial_sql = "SELECT * FROM users LIMIT 50;";
+        let editor_state = cx.new(|cx| EditorState::new(window, cx).default_value(initial_sql));
+        let table_filter_state =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Filtrer les tables…"));
+        let inline_input = cx.new(|cx| InputState::new(window, cx));
+
+        let inline_sub = cx.subscribe_in(&inline_input, window, |this, _, ev, _window, cx| {
+            match ev {
+                InputEvent::PressEnter { .. } | InputEvent::Blur => {
+                    this.finish_inline_edit(true, cx);
+                }
+                _ => {}
+            }
+        });
+
+        let saved_connections = storage::list_connections().unwrap_or_default();
+        let history_entries = history::list_history(100).unwrap_or_default();
+
+        Self {
+            rt,
+            saved_connections,
+            active_connection: None,
+            driver: None,
+            server_info: None,
+            databases: Vec::new(),
+            active_database: String::new(),
+            schema: None,
+            expanded_tables: HashSet::new(),
+            collapsed_groups: HashSet::new(),
+            connecting: false,
+            global_error: None,
+            tabs: vec![QueryTab::new("Requête 1", initial_sql)],
+            active_tab_idx: 0,
+            tab_counter: 2,
+            show_history: false,
+            show_editor: true,
+            show_pending_sql: false,
+            history_entries,
+            toast: None,
+            conn_modal: None,
+            editor_state,
+            table_filter_state,
+            inline_input,
+            editing_cell: None,
+            committing_edits: false,
+            _subscriptions: vec![inline_sub],
+            grid_v_scroll: UniformListScrollHandle::new(),
+            grid_h_scroll: ScrollHandle::new(),
+            focus_handle: cx.focus_handle(),
+        }
+    }
+
+    fn can_edit_active_tab(&self) -> bool {
+        self.driver.is_some()
+            && self.tabs[self.active_tab_idx]
+                .edit_target
+                .as_ref()
+                .map(|et| !et.primary_keys.is_empty())
+                .unwrap_or(false)
+    }
+
+    fn start_inline_edit(
+        &mut self,
+        row_idx: usize,
+        col_idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.can_edit_active_tab() {
+            return;
+        }
+        let tab = &self.tabs[self.active_tab_idx];
+        let initial_val = if let Some(edit) = tab.pending_edits.get(&(row_idx, col_idx)) {
+            edit.new_value.clone().unwrap_or_default()
+        } else if let Some(cell) = tab
+            .result
+            .as_ref()
+            .and_then(|r| r.rows.get(row_idx))
+            .and_then(|row| row.get(col_idx))
+        {
+            if matches!(cell, CellValue::Null) {
+                String::new()
+            } else {
+                format_cell(cell)
+            }
+        } else {
+            return;
+        };
+
+        self.editing_cell = Some((row_idx, col_idx));
+        self.inline_input.update(cx, |input, cx| {
+            input.set_value(initial_val, window, cx);
+            input.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    fn stage_cell_edit(
+        &mut self,
+        row_idx: usize,
+        col_idx: usize,
+        new_value: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let tab = &mut self.tabs[self.active_tab_idx];
+        let (Some(res), Some(et)) = (&tab.result, &tab.edit_target) else {
+            return;
+        };
+        if et.primary_keys.is_empty() {
+            return;
+        }
+        let (Some(row), Some(col)) = (res.rows.get(row_idx), res.columns.get(col_idx)) else {
+            return;
+        };
+
+        let mut pks = Vec::with_capacity(et.primary_keys.len());
+        for pk_name in &et.primary_keys {
+            if let Some(pk_idx) = res.columns.iter().position(|c| &c.name == pk_name) {
+                if let Some(val) = row.get(pk_idx) {
+                    pks.push((pk_name.clone(), val.clone()));
+                }
+            }
+        }
+        if pks.is_empty() {
+            return;
+        }
+
+        tab.pending_edits.insert(
+            (row_idx, col_idx),
+            PendingEdit {
+                column: col.name.clone(),
+                primary_keys: pks,
+                new_value,
+            },
+        );
+        cx.notify();
+    }
+
+    fn finish_inline_edit(&mut self, save: bool, cx: &mut Context<Self>) {
+        let Some((r_idx, c_idx)) = self.editing_cell.take() else {
+            return;
+        };
+        if save {
+            let val = self.inline_input.read(cx).value().to_string();
+            self.stage_cell_edit(r_idx, c_idx, Some(val), cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    fn commit_pending_edits(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.committing_edits {
+            return;
+        }
+        let Some(drv) = self.driver.clone() else {
+            return;
+        };
+        let Some(conn) = self.active_connection.clone() else {
+            return;
+        };
+        let tab = &self.tabs[self.active_tab_idx];
+        let Some(et) = tab.edit_target.clone() else {
+            return;
+        };
+        let table_ctx = tab.table_ctx.clone();
+        if tab.pending_edits.is_empty() {
+            return;
+        }
+
+        let requests: Vec<CellUpdateRequest> = tab
+            .pending_edits
+            .values()
+            .map(|e| CellUpdateRequest {
+                database: et.database.clone(),
+                table: et.table.clone(),
+                primary_keys: e.primary_keys.clone(),
+                column: e.column.clone(),
+                new_value: e.new_value.clone(),
+            })
+            .collect();
+        let count = requests.len();
+        let tab_idx = self.active_tab_idx;
+        let tab_id = tab.id.clone();
+
+        self.committing_edits = true;
+        self.editing_cell = None;
+        self.show_pending_sql = false;
+        cx.notify();
+
+        let rt = self.rt.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let outcome = rt
+                .spawn(async move {
+                    let mut total_affected: u64 = 0;
+                    for req in &requests {
+                        let sql_log = format_update_sql(req);
+                        let start = Instant::now();
+                        match drv.update_cell(req).await {
+                            Ok(affected) => {
+                                total_affected += affected;
+                                let _ = history::record_history(
+                                    conn.id.clone(),
+                                    conn.name.clone(),
+                                    Some(req.database.clone()),
+                                    sql_log,
+                                    start.elapsed().as_millis() as u64,
+                                    Some(affected as usize),
+                                    None,
+                                );
+                            }
+                            Err(e) => {
+                                let err_str = e.to_string();
+                                let _ = history::record_history(
+                                    conn.id.clone(),
+                                    conn.name.clone(),
+                                    Some(req.database.clone()),
+                                    sql_log,
+                                    start.elapsed().as_millis() as u64,
+                                    None,
+                                    Some(err_str.clone()),
+                                );
+                                return Err(err_str);
+                            }
+                        }
+                    }
+                    Ok::<_, String>((count, total_affected))
+                })
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()));
+
+            let _ = this.update_in(cx, |app, window, cx| {
+                app.committing_edits = false;
+                app.history_entries = history::list_history(100).unwrap_or_default();
+                match outcome {
+                    Ok((n, affected)) => {
+                        if let Some(t) = app.tabs.iter_mut().find(|t| t.id == tab_id) {
+                            t.pending_edits.clear();
+                        }
+                        app.toast = Some(format!(
+                            "{n} UPDATE exécuté(s) · {affected} ligne(s) affectée(s) (logué dans Historique)"
+                        ));
+                        if let Some(tc) = table_ctx {
+                            app.load_table_page(
+                                tab_idx,
+                                tc.database.clone(),
+                                tc.table.clone(),
+                                tc.page,
+                                tc.page_size,
+                                tc.order_col.clone(),
+                                tc.order_asc,
+                                window,
+                                cx,
+                            );
+                        } else {
+                            app.run_active_query(cx);
+                        }
+                    }
+                    Err(e) => {
+                        app.global_error = Some(e);
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn refresh_saved_connections(&mut self) {
+        self.saved_connections = storage::list_connections().unwrap_or_default();
+    }
+
+    fn test_modal_connection(&mut self, cx: &mut Context<Self>) {
+        let Some(modal) = &mut self.conn_modal else {
+            return;
+        };
+        let cfg = match modal.to_config(cx) {
+            Ok(mut c) => {
+                if let Err(e) = storage::resolve_password_if_needed(&mut c) {
+                    modal.test_result = Some(Err(e.to_string()));
+                    cx.notify();
+                    return;
+                }
+                c
+            }
+            Err(e) => {
+                modal.test_result = Some(Err(e));
+                cx.notify();
+                return;
+            }
+        };
+
+        modal.testing = true;
+        modal.test_result = None;
+        cx.notify();
+
+        let rt = self.rt.clone();
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn(async move {
+                    let drv = MariaDbDriver::connect(&cfg)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    let info = drv.server_info().await.map_err(|e| e.to_string())?;
+                    drv.close().await;
+                    Ok::<_, String>(format!("Connexion OK — MariaDB {}", info.version))
+                })
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()));
+
+            let _ = this.update(cx, |app, cx| {
+                if let Some(m) = &mut app.conn_modal {
+                    m.testing = false;
+                    m.test_result = Some(res);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn save_modal_connection(&mut self, connect_now: bool, cx: &mut Context<Self>) {
+        let Some(modal) = &mut self.conn_modal else {
+            return;
+        };
+        let cfg = match modal.to_config(cx) {
+            Ok(c) => c,
+            Err(e) => {
+                modal.test_result = Some(Err(e));
+                cx.notify();
+                return;
+            }
+        };
+
+        match storage::save_connection(cfg) {
+            Ok(saved) => {
+                self.conn_modal = None;
+                self.refresh_saved_connections();
+                if connect_now {
+                    self.connect_saved(saved, cx);
+                } else {
+                    cx.notify();
+                }
+            }
+            Err(e) => {
+                if let Some(m) = &mut self.conn_modal {
+                    m.test_result = Some(Err(e.to_string()));
+                }
+                cx.notify();
+            }
+        }
+    }
+
+    fn delete_saved_connection(&mut self, id: String, cx: &mut Context<Self>) {
+        let _ = storage::delete_connection(&id);
+        if self
+            .active_connection
+            .as_ref()
+            .map(|a| a.id == id)
+            .unwrap_or(false)
+        {
+            self.disconnect(cx);
+        }
+        self.refresh_saved_connections();
+        cx.notify();
+    }
+
+    fn sync_editor_to_active_tab(&mut self, cx: &App) {
+        let current = self.editor_state.read(cx).value().to_string();
+        if let Some(tab) = self.tabs.get_mut(self.active_tab_idx) {
+            tab.sql = current;
+        }
+    }
+
+    fn load_active_tab_into_editor(&self, window: &mut Window, cx: &mut App) {
+        let sql = self
+            .tabs
+            .get(self.active_tab_idx)
+            .map(|t| t.sql.clone())
+            .unwrap_or_default();
+        self.editor_state.update(cx, |state, cx| {
+            state.set_value(sql, window, cx);
+        });
+    }
+
+    fn switch_tab(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if idx >= self.tabs.len() || idx == self.active_tab_idx {
+            return;
+        }
+        self.sync_editor_to_active_tab(cx);
+        self.active_tab_idx = idx;
+        self.load_active_tab_into_editor(window, cx);
+        cx.notify();
+    }
+
+    fn add_tab(
+        &mut self,
+        title: Option<String>,
+        sql: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> usize {
+        self.sync_editor_to_active_tab(cx);
+        let title = title.unwrap_or_else(|| {
+            let n = self.tab_counter;
+            self.tab_counter += 1;
+            format!("Requête {n}")
+        });
+        self.tabs.push(QueryTab::new(title, sql));
+        self.active_tab_idx = self.tabs.len() - 1;
+        self.load_active_tab_into_editor(window, cx);
+        cx.notify();
+        self.active_tab_idx
+    }
+
+    fn close_tab(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tabs.len() <= 1 {
+            self.tabs[0].sql.clear();
+            self.tabs[0].result = None;
+            self.tabs[0].error = None;
+            self.load_active_tab_into_editor(window, cx);
+            cx.notify();
+            return;
+        }
+        self.sync_editor_to_active_tab(cx);
+        self.tabs.remove(idx);
+        if self.active_tab_idx >= self.tabs.len() {
+            self.active_tab_idx = self.tabs.len() - 1;
+        }
+        self.load_active_tab_into_editor(window, cx);
+        cx.notify();
+    }
+
+    fn connect_saved(&mut self, conn: ConnectionConfig, cx: &mut Context<Self>) {
+        self.connecting = true;
+        self.global_error = None;
+        cx.notify();
+
+        if let Some(old) = self.driver.take() {
+            let rt = self.rt.clone();
+            rt.spawn(async move {
+                old.close().await;
+            });
+        }
+
+        let rt = self.rt.clone();
+        let conn_clone = conn.clone();
+
+        cx.spawn(async move |this, cx| {
+            let outcome = rt
+                .spawn(async move {
+                    let full_cfg = storage::get_connection_with_secret(&conn_clone.id)
+                        .map_err(|e| e.to_string())?;
+                    let drv = MariaDbDriver::connect(&full_cfg)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    let drv: Arc<dyn DatabaseDriver> = Arc::new(drv);
+                    let info = drv.server_info().await.map_err(|e| e.to_string())?;
+                    let dbs = drv.list_databases().await.unwrap_or_default();
+                    Ok::<_, String>((drv, info, dbs))
+                })
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()));
+
+            let _ = this.update(cx, |app, cx| {
+                app.connecting = false;
+                match outcome {
+                    Ok((drv, info, dbs)) => {
+                        let target_db = info
+                            .current_database
+                            .clone()
+                            .or_else(|| conn.database.clone())
+                            .or_else(|| dbs.first().map(|d| d.name.clone()))
+                            .unwrap_or_default();
+                        app.driver = Some(drv);
+                        app.active_connection = Some(conn);
+                        app.server_info = Some(info);
+                        app.databases = dbs;
+                        if !target_db.is_empty() {
+                            app.select_database(target_db, cx);
+                        }
+                    }
+                    Err(e) => app.global_error = Some(e),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn disconnect(&mut self, cx: &mut Context<Self>) {
+        if let Some(old) = self.driver.take() {
+            self.rt.spawn(async move {
+                old.close().await;
+            });
+        }
+        self.active_connection = None;
+        self.server_info = None;
+        self.databases.clear();
+        self.active_database.clear();
+        self.schema = None;
+        self.expanded_tables.clear();
+        cx.notify();
+    }
+
+    fn select_database(&mut self, db: String, cx: &mut Context<Self>) {
+        let Some(drv) = self.driver.clone() else {
+            return;
+        };
+        self.active_database = db.clone();
+        self.expanded_tables.clear();
+        cx.notify();
+
+        let rt = self.rt.clone();
+        cx.spawn(async move |this, cx| {
+            let db_for_task = db.clone();
+            let res = rt
+                .spawn(async move {
+                    drv.get_schema_tree(&db_for_task)
+                        .await
+                        .map_err(|e| e.to_string())
+                })
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()));
+
+            let _ = this.update(cx, |app, cx| {
+                if app.active_database == db {
+                    match res {
+                        Ok(tree) => app.schema = Some(tree),
+                        Err(e) => app.global_error = Some(e),
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn run_active_query(&mut self, cx: &mut Context<Self>) {
+        self.sync_editor_to_active_tab(cx);
+        let Some(drv) = self.driver.clone() else {
+            return;
+        };
+        let Some(conn) = self.active_connection.clone() else {
+            return;
+        };
+        let tab = &mut self.tabs[self.active_tab_idx];
+        if tab.loading || tab.sql.trim().is_empty() {
+            return;
+        }
+
+        let tab_id = tab.id.clone();
+        let query_id = Uuid::new_v4().to_string();
+        let sql = tab.sql.clone();
+        let db = if self.active_database.is_empty() {
+            None
+        } else {
+            Some(self.active_database.clone())
+        };
+
+        tab.loading = true;
+        tab.error = None;
+        tab.table_ctx = None;
+        tab.edit_target = None;
+        tab.pending_edits.clear();
+        tab.active_query_id = Some(query_id.clone());
+        self.editing_cell = None;
+        cx.notify();
+
+        let sql_for_detect = sql.clone();
+        let rt = self.rt.clone();
+        cx.spawn(async move |this, cx| {
+            let outcome = rt
+                .spawn(async move {
+                    let start = Instant::now();
+                    match drv.execute_query(&query_id, &sql, 500).await {
+                        Ok(r) => {
+                            let _ = history::record_history(
+                                conn.id,
+                                conn.name,
+                                db,
+                                sql,
+                                r.elapsed_ms,
+                                Some(r.rows.len()),
+                                None,
+                            );
+                            Ok(r)
+                        }
+                        Err(e) => {
+                            let err_str = e.to_string();
+                            let _ = history::record_history(
+                                conn.id,
+                                conn.name,
+                                db,
+                                sql,
+                                start.elapsed().as_millis() as u64,
+                                None,
+                                Some(err_str.clone()),
+                            );
+                            Err(err_str)
+                        }
+                    }
+                })
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()));
+
+            let _ = this.update(cx, |app, cx| {
+                let detected = outcome.as_ref().ok().and_then(|res| {
+                    detect_editable_table(
+                        &sql_for_detect,
+                        &app.active_database,
+                        app.schema.as_ref(),
+                        res,
+                    )
+                });
+                if let Some(t) = app.tabs.iter_mut().find(|t| t.id == tab_id) {
+                    t.loading = false;
+                    t.active_query_id = None;
+                    t.selected_cell = None;
+                    match outcome {
+                        Ok(r) => {
+                            t.edit_target = detected;
+                            t.result = Some(r);
+                            t.error = None;
+                        }
+                        Err(e) => t.error = Some(e),
+                    }
+                }
+                app.history_entries = history::list_history(100).unwrap_or_default();
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn cancel_active_query(&mut self) {
+        let Some(drv) = self.driver.clone() else {
+            return;
+        };
+        let Some(qid) = self.tabs[self.active_tab_idx].active_query_id.clone() else {
+            return;
+        };
+        self.rt.spawn(async move {
+            let _ = drv.cancel_query(&qid).await;
+        });
+    }
+
+    fn load_table_page(
+        &mut self,
+        tab_idx: usize,
+        database: String,
+        table: String,
+        page: usize,
+        page_size: usize,
+        order_col: Option<String>,
+        order_asc: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(drv) = self.driver.clone() else {
+            return;
+        };
+        let tab = &mut self.tabs[tab_idx];
+        let tab_id = tab.id.clone();
+        tab.loading = true;
+        tab.error = None;
+
+        let order_sql = match &order_col {
+            Some(c) => format!(" ORDER BY `{c}` {}", if order_asc { "ASC" } else { "DESC" }),
+            None => String::new(),
+        };
+        let sql = format!(
+            "SELECT * FROM `{database}`.`{table}`{order_sql} LIMIT {page_size} OFFSET {};",
+            page * page_size
+        );
+        tab.sql = sql.clone();
+        if tab_idx == self.active_tab_idx {
+            self.load_active_tab_into_editor(window, cx);
+        }
+        cx.notify();
+
+        let rt = self.rt.clone();
+        cx.spawn(async move |this, cx| {
+            let db_c = database.clone();
+            let tbl_c = table.clone();
+            let oc_c = order_col.clone();
+            let res: Result<TablePageResult, String> = rt
+                .spawn(async move {
+                    drv.fetch_table_page(
+                        &db_c,
+                        &tbl_c,
+                        page_size,
+                        page * page_size,
+                        oc_c.map(|c| (c, order_asc)),
+                    )
+                    .await
+                    .map_err(|e| e.to_string())
+                })
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()));
+
+            let _ = this.update(cx, |app, cx| {
+                if let Some(t) = app.tabs.iter_mut().find(|t| t.id == tab_id) {
+                    t.loading = false;
+                    t.selected_cell = None;
+                    match res {
+                        Ok(page_res) => {
+                            let pks = page_res.primary_keys;
+                            t.edit_target = if pks.is_empty() {
+                                None
+                            } else {
+                                Some(EditTarget {
+                                    database: database.clone(),
+                                    table: table.clone(),
+                                    primary_keys: pks.clone(),
+                                })
+                            };
+                            t.table_ctx = Some(TableContext {
+                                database,
+                                table,
+                                primary_keys: pks,
+                                total_rows: page_res.total_rows,
+                                page,
+                                page_size,
+                                order_col,
+                                order_asc,
+                            });
+                            t.pending_edits.clear();
+                            t.result = Some(page_res.result);
+                            t.error = None;
+                        }
+                        Err(e) => t.error = Some(e),
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let active_tab = &self.tabs[self.active_tab_idx];
+        let is_loading = active_tab.loading;
+        let is_connected = self.active_connection.is_some();
+
+        div()
+            .h(px(44.))
+            .w_full()
+            .px_3()
+            .flex()
+            .items_center()
+            .justify_between()
+            .bg(rgb(BG_HEADER))
+            .border_b_1()
+            .border_color(rgb(BORDER))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(SKY))
+                            .child("QueryDeck GPUI"),
+                    )
+                    .children(self.active_connection.as_ref().zip(self.server_info.as_ref()).map(
+                        |(conn, info)| {
+                            let (env_lbl, env_col) = env_badge(&conn.environment);
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .bg(rgb(BG_HOVER))
+                                        .text_xs()
+                                        .text_color(rgb(env_col))
+                                        .child(env_lbl),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(TEXT_MAIN))
+                                        .child(conn.name.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .bg(rgba(0x10b98126))
+                                        .text_xs()
+                                        .text_color(rgb(EMERALD))
+                                        .child(format!("MariaDB {}", info.version)),
+                                )
+                        },
+                    ))
+                    .when(!is_connected, |el| {
+                        el.child(
+                            div()
+                                .px_2()
+                                .py_0p5()
+                                .rounded_sm()
+                                .bg(rgb(BG_HOVER))
+                                .text_xs()
+                                .text_color(rgb(if self.connecting { SKY } else { TEXT_SUB }))
+                                .child(if self.connecting {
+                                    "Connexion…"
+                                } else {
+                                    "Déconnecté"
+                                }),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .when(is_connected && is_loading, |el| {
+                        el.child(
+                            Button::new("btn-stop")
+                                .danger()
+                                .small()
+                                .label("■ Stop (KILL QUERY)")
+                                .on_click(cx.listener(|this, _, _, _| {
+                                    this.cancel_active_query();
+                                })),
+                        )
+                    })
+                    .when(is_connected && !is_loading, |el| {
+                        el.child(
+                            Button::new("btn-run")
+                                .primary()
+                                .small()
+                                .label("▶ Exécuter (Ctrl+Enter)")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.run_active_query(cx);
+                                })),
+                        )
+                    })
+                    .when(!is_connected, |el| {
+                        el.child(
+                            Button::new("btn-new-conn-top")
+                                .primary()
+                                .small()
+                                .label("+ Nouvelle connexion")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.conn_modal = Some(ConnModalState::new_empty(window, cx));
+                                    cx.notify();
+                                })),
+                        )
+                    })
+                    .when(is_connected, |el| {
+                        el.child(
+                            Button::new("btn-disconnect")
+                                .small()
+                                .label("Déconnecter")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.disconnect(cx);
+                                })),
+                        )
+                    })
+                    .child(
+                        Button::new("btn-history")
+                            .small()
+                            .label("Historique")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.show_history = !this.show_history;
+                                if this.show_history {
+                                    this.history_entries =
+                                        history::list_history(100).unwrap_or_default();
+                                }
+                                cx.notify();
+                            })),
+                    ),
+            )
+    }
+
+    fn render_connection_item(
+        &self,
+        i: usize,
+        conn: &ConnectionConfig,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let is_active = self
+            .active_connection
+            .as_ref()
+            .map(|a| a.id == conn.id)
+            .unwrap_or(false);
+        let has_ssh = conn
+            .ssh_tunnel
+            .as_ref()
+            .map(|s| s.enabled)
+            .unwrap_or(false);
+        let conn_connect = conn.clone();
+        let conn_edit = conn.clone();
+        let conn_del_id = conn.id.clone();
+
+        div()
+            .id(("conn", i))
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .cursor_pointer()
+            .bg(if is_active {
+                rgba(0x0ea5e922)
+            } else {
+                rgba(0x00000000)
+            })
+            .border_1()
+            .border_color(if is_active {
+                rgb(SKY)
+            } else {
+                rgb(BG_PANEL)
+            })
+            .hover(|s| s.bg(rgb(BG_HOVER)))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.connect_saved(conn_connect.clone(), cx);
+            }))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .size(px(7.))
+                                    .rounded_full()
+                                    .bg(rgb(if is_active { EMERALD } else { TEXT_MUTED })),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(TEXT_MAIN))
+                                    .child(conn.name.clone()),
+                            )
+                            .when(has_ssh, |el| {
+                                el.child(
+                                    div()
+                                        .px_1()
+                                        .rounded_sm()
+                                        .bg(rgba(0x38bdf822))
+                                        .text_xs()
+                                        .text_color(rgb(SKY))
+                                        .child("SSH"),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .id(("conn-edit", i))
+                                    .px_1()
+                                    .text_xs()
+                                    .text_color(rgb(TEXT_MUTED))
+                                    .hover(|s| s.text_color(rgb(TEXT_MAIN)))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.conn_modal =
+                                            Some(ConnModalState::from_config(&conn_edit, window, cx));
+                                        cx.notify();
+                                    }))
+                                    .child("✎"),
+                            )
+                            .child(
+                                div()
+                                    .id(("conn-del", i))
+                                    .px_1()
+                                    .text_xs()
+                                    .text_color(rgb(TEXT_MUTED))
+                                    .hover(|s| s.text_color(rgb(RED)))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.delete_saved_connection(conn_del_id.clone(), cx);
+                                    }))
+                                    .child("✕"),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .pl_4()
+                    .text_xs()
+                    .text_color(rgb(TEXT_MUTED))
+                    .child(format!("{}@{}:{}", conn.username, conn.host, conn.port)),
+            )
+            .into_any_element()
+    }
+
+    fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let filter_q = self.table_filter_state.read(cx).value().trim().to_lowercase();
+
+        let mut ungrouped: Vec<(usize, &ConnectionConfig)> = Vec::new();
+        let mut grouped: BTreeMap<String, Vec<(usize, &ConnectionConfig)>> = BTreeMap::new();
+        for (i, conn) in self.saved_connections.iter().enumerate() {
+            match conn.group.as_deref().map(str::trim).filter(|g| !g.is_empty()) {
+                Some(g) => grouped.entry(g.to_string()).or_default().push((i, conn)),
+                None => ungrouped.push((i, conn)),
+            }
+        }
+
+        div()
+            .w(px(280.))
+            .h_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(BG_PANEL))
+            .border_r_1()
+            .border_color(rgb(BORDER))
+            // Saved Connections
+            .child(
+                div()
+                    .p_2()
+                    .border_b_1()
+                    .border_color(rgb(BORDER))
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(TEXT_MUTED))
+                                    .child(format!("CONNEXIONS ({})", self.saved_connections.len())),
+                            )
+                            .child(
+                                Button::new("btn-add-conn")
+                                    .small()
+                                    .label("+ Ajouter")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.conn_modal =
+                                            Some(ConnModalState::new_empty(window, cx));
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("conns-scroll")
+                            .max_h(px(230.))
+                            .overflow_y_scroll()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            // Ungrouped connections first
+                            .children(
+                                ungrouped
+                                    .into_iter()
+                                    .map(|(i, conn)| self.render_connection_item(i, conn, cx)),
+                            )
+                            // Collapsible connection groups (alphabetical)
+                            .children(grouped.into_iter().enumerate().map(
+                                |(g_idx, (group_name, conns))| {
+                                    let is_collapsed = self.collapsed_groups.contains(&group_name);
+                                    let toggle_name = group_name.clone();
+                                    let count = conns.len();
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_0p5()
+                                        .child(
+                                            div()
+                                                .id(("grp", g_idx))
+                                                .px_1p5()
+                                                .py_0p5()
+                                                .rounded_sm()
+                                                .cursor_pointer()
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .hover(|s| s.bg(rgb(BG_HOVER)))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    if !this.collapsed_groups.remove(&toggle_name) {
+                                                        this.collapsed_groups
+                                                            .insert(toggle_name.clone());
+                                                    }
+                                                    cx.notify();
+                                                }))
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap_1()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(rgb(TEXT_SUB))
+                                                        .child(if is_collapsed { "▸" } else { "▾" })
+                                                        .child(group_name),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(rgb(TEXT_MUTED))
+                                                        .child(format!("{count}")),
+                                                ),
+                                        )
+                                        .when(!is_collapsed, |el| {
+                                            el.child(
+                                                div()
+                                                    .ml_2()
+                                                    .pl_1p5()
+                                                    .border_l_1()
+                                                    .border_color(rgb(BORDER))
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap_0p5()
+                                                    .children(conns.into_iter().map(|(i, conn)| {
+                                                        self.render_connection_item(i, conn, cx)
+                                                    })),
+                                            )
+                                        })
+                                },
+                            )),
+                    ),
+            )
+            // Databases
+            .child(
+                div()
+                    .p_2()
+                    .border_b_1()
+                    .border_color(rgb(BORDER))
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(TEXT_MUTED))
+                            .child(format!("BASES ({})", self.databases.len())),
+                    )
+                    .child(
+                        div()
+                            .id("dbs-scroll")
+                            .max_h(px(96.))
+                            .overflow_y_scroll()
+                            .flex()
+                            .flex_wrap()
+                            .gap_1()
+                            .children(self.databases.iter().enumerate().map(|(i, db)| {
+                                let selected = db.name == self.active_database;
+                                let db_name = db.name.clone();
+                                div()
+                                    .id(("db", i))
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .bg(if selected { rgb(SKY) } else { rgb(BG_HOVER) })
+                                    .text_color(rgb(if selected { BG_APP } else { TEXT_SUB }))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.select_database(db_name.clone(), cx);
+                                    }))
+                                    .child(db.name.clone())
+                            })),
+                    ),
+            )
+            // Collapsible Tables + Filter
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .p_2()
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(TEXT_MUTED))
+                            .child(match &self.schema {
+                                Some(s) => format!("TABLES ({})", s.tables.len()),
+                                None => "TABLES".into(),
+                            }),
+                    )
+                    .child(Input::new(&self.table_filter_state).small())
+                    .child(
+                        div()
+                            .id("tables-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .children(self.schema.iter().flat_map(|s| s.tables.iter()).enumerate().filter_map(
+                                |(idx, table)| {
+                                    if !filter_q.is_empty()
+                                        && !table.name.to_lowercase().contains(&filter_q)
+                                    {
+                                        return None;
+                                    }
+                                    let is_expanded = self.expanded_tables.contains(&table.name);
+                                    let name_for_toggle = table.name.clone();
+                                    let name_for_open = table.name.clone();
+                                    let rows_hint = table
+                                        .estimated_rows
+                                        .map(|r| format!("~{r}"))
+                                        .unwrap_or_default();
+
+                                    Some(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .rounded_sm()
+                                                    .hover(|s| s.bg(rgb(BG_HOVER)))
+                                                    .child(
+                                                        div()
+                                                            .id(("exp", idx))
+                                                            .w(px(20.))
+                                                            .h(px(24.))
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .cursor_pointer()
+                                                            .text_xs()
+                                                            .text_color(rgb(TEXT_MUTED))
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    if !this
+                                                                        .expanded_tables
+                                                                        .remove(&name_for_toggle)
+                                                                    {
+                                                                        this.expanded_tables.insert(
+                                                                            name_for_toggle.clone(),
+                                                                        );
+                                                                    }
+                                                                    cx.notify();
+                                                                },
+                                                            ))
+                                                            .child(if is_expanded {
+                                                                "▾"
+                                                            } else {
+                                                                "▸"
+                                                            }),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .id(("tbl", idx))
+                                                            .flex_1()
+                                                            .py_1()
+                                                            .pr_2()
+                                                            .cursor_pointer()
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_between()
+                                                            .on_click(cx.listener(
+                                                                move |this, _, window, cx| {
+                                                                    let db =
+                                                                        this.active_database.clone();
+                                                                    let sql = format!(
+                                                                        "SELECT * FROM `{db}`.`{name_for_open}` LIMIT 100;"
+                                                                    );
+                                                                    let tab_idx = this.add_tab(
+                                                                        Some(name_for_open.clone()),
+                                                                        sql,
+                                                                        window,
+                                                                        cx,
+                                                                    );
+                                                                    this.load_table_page(
+                                                                        tab_idx,
+                                                                        db,
+                                                                        name_for_open.clone(),
+                                                                        0,
+                                                                        100,
+                                                                        None,
+                                                                        true,
+                                                                        window,
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            ))
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .text_color(rgb(TEXT_MAIN))
+                                                                    .child(table.name.clone()),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .text_color(rgb(TEXT_MUTED))
+                                                                    .child(rows_hint),
+                                                            ),
+                                                    ),
+                                            )
+                                            .when(is_expanded, |el| {
+                                                el.child(
+                                                    div()
+                                                        .ml_4()
+                                                        .pl_2()
+                                                        .border_l_1()
+                                                        .border_color(rgb(BORDER))
+                                                        .flex()
+                                                        .flex_col()
+                                                        .children(table.columns.iter().map(|col| {
+                                                            div()
+                                                                .py_0p5()
+                                                                .flex()
+                                                                .justify_between()
+                                                                .text_xs()
+                                                                .child(
+                                                                    div()
+                                                                        .text_color(rgb(
+                                                                            if col.is_primary_key {
+                                                                                AMBER
+                                                                            } else {
+                                                                                TEXT_SUB
+                                                                            },
+                                                                        ))
+                                                                        .child(col.name.clone()),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .text_color(rgb(TEXT_MUTED))
+                                                                        .child(
+                                                                            col.data_type.clone(),
+                                                                        ),
+                                                                )
+                                                        })),
+                                                )
+                                            }),
+                                    )
+                                },
+                            )),
+                    ),
+            )
+    }
+
+    fn render_results(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let tab = &self.tabs[self.active_tab_idx];
+
+        if let Some(err) = &tab.error {
+            return div()
+                .flex_1()
+                .p_4()
+                .child(
+                    div()
+                        .p_3()
+                        .rounded_md()
+                        .bg(rgba(0x7f1d1d44))
+                        .border_1()
+                        .border_color(rgb(RED))
+                        .text_xs()
+                        .text_color(rgb(RED))
+                        .child(err.clone()),
+                )
+                .into_any_element();
+        }
+
+        if tab.loading && tab.result.is_none() {
+            return div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_xs()
+                .text_color(rgb(SKY))
+                .child("Chargement des résultats…")
+                .into_any_element();
+        }
+
+        let Some(result) = &tab.result else {
+            return div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_xs()
+                .text_color(rgb(TEXT_MUTED))
+                .child("Écris une requête SQL puis clique sur ▶ Exécuter.")
+                .into_any_element();
+        };
+
+        if result.columns.is_empty() {
+            return div()
+                .flex_1()
+                .p_4()
+                .text_xs()
+                .text_color(rgb(EMERALD))
+                .child(format!(
+                    "Requête exécutée avec succès — {} ligne(s) affectée(s) ({} ms).",
+                    result.rows_affected, result.elapsed_ms
+                ))
+                .into_any_element();
+        }
+
+        let tctx = tab.table_ctx.clone();
+        let can_edit = self.can_edit_active_tab();
+        let pending_count = tab.pending_edits.len();
+        let row_count = result.rows.len();
+        let col_widths: Vec<f32> = result
+            .columns
+            .iter()
+            .map(|c| smart_col_width(&c.name, &c.type_name))
+            .collect();
+        let total_grid_width: f32 = 44.0 + col_widths.iter().sum::<f32>();
+
+        // Selected cell inspector text
+        let inspector = tab.selected_cell.and_then(|(r, c)| {
+            let col_name = result.columns.get(c)?.name.clone();
+            let raw = if let Some(edit) = tab.pending_edits.get(&(r, c)) {
+                edit.new_value.clone().unwrap_or_else(|| "NULL".into())
+            } else {
+                format_cell(result.rows.get(r)?.get(c)?)
+            };
+            let pretty = try_pretty_json(&raw).unwrap_or(raw);
+            Some((r, c, col_name, pretty))
+        });
+
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            // Results toolbar
+            .child(
+                div()
+                    .px_3()
+                    .py_1()
+                    .bg(rgb(BG_PANEL))
+                    .border_b_1()
+                    .border_color(rgb(BORDER))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .text_xs()
+                    .text_color(rgb(TEXT_SUB))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Button::new("btn-toggle-editor")
+                                    .small()
+                                    .label(if self.show_editor {
+                                        "Éditeur ▾"
+                                    } else {
+                                        "Éditeur ▸"
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.show_editor = !this.show_editor;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(format!(
+                                "{} ligne(s){} · {} ms",
+                                result.rows.len(),
+                                tctx.as_ref()
+                                    .and_then(|tc| tc.total_rows)
+                                    .map(|t| format!(" (total : {t})"))
+                                    .unwrap_or_default(),
+                                result.elapsed_ms
+                            ))
+                            .when(can_edit && pending_count == 0, |el| {
+                                el.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(TEXT_MUTED))
+                                        .child("· Double-clic pour éditer"),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .when(pending_count > 0, |el| {
+                                el.child(
+                                    div()
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .bg(rgba(0xf59e0b2a))
+                                        .text_xs()
+                                        .text_color(rgb(AMBER))
+                                        .child(format!("{pending_count} modif(s)")),
+                                )
+                                .child(
+                                    Button::new("btn-preview-sql")
+                                        .small()
+                                        .label(if self.show_pending_sql {
+                                            "Masquer SQL"
+                                        } else {
+                                            "Voir SQL"
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.show_pending_sql = !this.show_pending_sql;
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new("btn-commit-edits")
+                                        .primary()
+                                        .small()
+                                        .disabled(self.committing_edits)
+                                        .label(if self.committing_edits {
+                                            "Commit…"
+                                        } else {
+                                            "Appliquer"
+                                        })
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.commit_pending_edits(window, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("btn-discard-edits")
+                                        .small()
+                                        .disabled(self.committing_edits)
+                                        .label("Annuler")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.editing_cell = None;
+                                            this.show_pending_sql = false;
+                                            this.tabs[this.active_tab_idx].pending_edits.clear();
+                                            cx.notify();
+                                        })),
+                                )
+                            })
+                            .children(tctx.clone().map(|tc| {
+                                let total_pages = tc
+                                    .total_rows
+                                    .map(|t| (t as usize).div_ceil(tc.page_size).max(1));
+                                let can_prev = tc.page > 0;
+                                let can_next = match total_pages {
+                                    Some(tp) => tc.page + 1 < tp,
+                                    None => result.rows.len() >= tc.page_size,
+                                };
+                                let tc_prev = tc.clone();
+                                let tc_next = tc.clone();
+
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        Button::new("pg-prev")
+                                            .small()
+                                            .disabled(!can_prev)
+                                            .label("◀")
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.load_table_page(
+                                                    this.active_tab_idx,
+                                                    tc_prev.database.clone(),
+                                                    tc_prev.table.clone(),
+                                                    tc_prev.page.saturating_sub(1),
+                                                    tc_prev.page_size,
+                                                    tc_prev.order_col.clone(),
+                                                    tc_prev.order_asc,
+                                                    window,
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                                    .child(div().px_1().child(match total_pages {
+                                        Some(tp) => format!("{} / {tp}", tc.page + 1),
+                                        None => format!("Page {}", tc.page + 1),
+                                    }))
+                                    .child(
+                                        Button::new("pg-next")
+                                            .small()
+                                            .disabled(!can_next)
+                                            .label("▶")
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.load_table_page(
+                                                    this.active_tab_idx,
+                                                    tc_next.database.clone(),
+                                                    tc_next.table.clone(),
+                                                    tc_next.page + 1,
+                                                    tc_next.page_size,
+                                                    tc_next.order_col.clone(),
+                                                    tc_next.order_asc,
+                                                    window,
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                            }))
+                            .child(
+                                Button::new("btn-csv")
+                                    .small()
+                                    .label("Copier CSV")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some(res) =
+                                            &this.tabs[this.active_tab_idx].result
+                                        {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                result_to_csv(res),
+                                            ));
+                                            this.toast = Some("CSV copié !".into());
+                                            cx.notify();
+                                        }
+                                    })),
+                            ),
+                    ),
+            )
+            // Pending SQL preview bar (when "Voir SQL" is toggled)
+            .when(self.show_pending_sql && pending_count > 0, |el| {
+                let preview_lines: Vec<String> = tab
+                    .edit_target
+                    .as_ref()
+                    .map(|et| {
+                        tab.pending_edits
+                            .values()
+                            .map(|e| {
+                                format_update_sql(&CellUpdateRequest {
+                                    database: et.database.clone(),
+                                    table: et.table.clone(),
+                                    primary_keys: e.primary_keys.clone(),
+                                    column: e.column.clone(),
+                                    new_value: e.new_value.clone(),
+                                })
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                el.child(
+                    div()
+                        .id("pending-sql-preview")
+                        .max_h(px(120.))
+                        .overflow_y_scroll()
+                        .px_3()
+                        .py_2()
+                        .bg(rgba(0xf59e0b14))
+                        .border_b_1()
+                        .border_color(rgb(BORDER))
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .children(preview_lines.into_iter().map(|line| {
+                            div().text_xs().text_color(rgb(AMBER)).child(line)
+                        })),
+                )
+            })
+            // 2D Grid: sticky horizontal-scrolled header + GPU-virtualized vertical uniform_list
+            // Normal mouse wheel = vertical; Shift+wheel / trackpad X / bottom scrollbar = horizontal.
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
+                        let px_delta = ev.delta.pixel_delta(px(28.));
+                        let dx = if ev.modifiers.shift && !px_delta.y.is_zero() {
+                            px_delta.y
+                        } else if !px_delta.x.is_zero() {
+                            px_delta.x
+                        } else {
+                            return;
+                        };
+                        let cur = this.grid_h_scroll.offset();
+                        let max_x = this.grid_h_scroll.max_offset().x;
+                        let next_x = (cur.x + dx).clamp(-max_x, px(0.));
+                        this.grid_h_scroll.set_offset(point(next_x, cur.y));
+                        cx.notify();
+                    }))
+                    // Sticky Header Row (owns the horizontal ScrollHandle for exact max_offset)
+                    .child(
+                        div()
+                            .id("grid-header-x")
+                            .h(px(34.))
+                            .w_full()
+                            .flex_shrink_0()
+                            .overflow_x_scroll()
+                            .track_scroll(&self.grid_h_scroll)
+                            .bg(rgb(BG_HEADER))
+                            .border_b_1()
+                            .border_color(rgb(BORDER))
+                            .child(
+                                div()
+                                    .w(px(total_grid_width))
+                                    .min_w_full()
+                                    .h_full()
+                                    .flex()
+                                    .child(
+                                        div()
+                                            .w(px(44.))
+                                            .h_full()
+                                            .flex_shrink_0()
+                                            .px_2()
+                                            .flex()
+                                            .items_center()
+                                            .border_r_1()
+                                            .border_color(rgb(BORDER))
+                                            .text_xs()
+                                            .text_color(rgb(TEXT_MUTED))
+                                            .child("#"),
+                                    )
+                                    .children(result.columns.iter().enumerate().map(|(c_idx, col)| {
+                                        let col_w = col_widths[c_idx];
+                                        let is_pk = tab
+                                            .edit_target
+                                            .as_ref()
+                                            .map(|et| et.primary_keys.contains(&col.name))
+                                            .unwrap_or(false);
+                                        let is_sorted = tctx
+                                            .as_ref()
+                                            .and_then(|tc| tc.order_col.as_deref())
+                                            == Some(col.name.as_str());
+                                        let sort_arrow = if is_sorted {
+                                            if tctx.as_ref().map(|tc| tc.order_asc).unwrap_or(true) {
+                                                " ▲"
+                                            } else {
+                                                " ▼"
+                                            }
+                                        } else {
+                                            ""
+                                        };
+                                        let col_name = col.name.clone();
+                                        let tc_opt = tctx.clone();
+                                        div()
+                                            .id(("col-hdr", c_idx))
+                                            .w(px(col_w))
+                                            .h_full()
+                                            .flex_shrink_0()
+                                            .overflow_hidden()
+                                            .px_2()
+                                            .flex()
+                                            .flex_col()
+                                            .justify_center()
+                                            .border_r_1()
+                                            .border_color(rgb(BORDER))
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(rgb(BG_HOVER)))
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                if let Some(tc) = &tc_opt {
+                                                    let asc = if tc.order_col.as_deref()
+                                                        == Some(col_name.as_str())
+                                                    {
+                                                        !tc.order_asc
+                                                    } else {
+                                                        true
+                                                    };
+                                                    this.load_table_page(
+                                                        this.active_tab_idx,
+                                                        tc.database.clone(),
+                                                        tc.table.clone(),
+                                                        0,
+                                                        tc.page_size,
+                                                        Some(col_name.clone()),
+                                                        asc,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                }
+                                            }))
+                                            .child(
+                                                div()
+                                                    .whitespace_nowrap()
+                                                    .overflow_hidden()
+                                                    .text_ellipsis()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(if is_pk {
+                                                        AMBER
+                                                    } else {
+                                                        TEXT_MAIN
+                                                    }))
+                                                    .child(format!(
+                                                        "{}{}{}",
+                                                        if is_pk { "* " } else { "" },
+                                                        col.name,
+                                                        sort_arrow
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .whitespace_nowrap()
+                                                    .overflow_hidden()
+                                                    .text_ellipsis()
+                                                    .text_xs()
+                                                    .text_color(rgb(TEXT_MUTED))
+                                                    .child(col.type_name.clone()),
+                                            )
+                                    })),
+                            ),
+                    )
+                    // Virtualized Vertical Data Rows (normal wheel ALWAYS scrolls vertically)
+                    .child(
+                        uniform_list(
+                            "grid-rows",
+                            row_count,
+                            cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
+                                let tab = &this.tabs[this.active_tab_idx];
+                                let Some(res) = &tab.result else {
+                                    return Vec::new();
+                                };
+                                let h_offset_x = this.grid_h_scroll.offset().x;
+                                let offset = tab
+                                    .table_ctx
+                                    .as_ref()
+                                    .map(|tc| tc.page * tc.page_size)
+                                    .unwrap_or(0);
+                                let mut items = Vec::with_capacity(range.len());
+
+                                for r_idx in range {
+                                    let Some(row) = res.rows.get(r_idx) else {
+                                        continue;
+                                    };
+                                    let row_bg = if r_idx % 2 == 1 {
+                                        BG_ROW_ALT
+                                    } else {
+                                        BG_APP
+                                    };
+
+                                    let el = div()
+                                        .h(px(26.))
+                                        .w_full()
+                                        .overflow_hidden()
+                                        .bg(rgb(row_bg))
+                                        .border_b_1()
+                                        .border_color(rgb(0x18181b))
+                                        .hover(|s| s.bg(rgb(0x1c1c22)))
+                                        .child(
+                                            div()
+                                                .ml(h_offset_x)
+                                                .w(px(total_grid_width))
+                                                .min_w_full()
+                                                .h_full()
+                                                .flex()
+                                                .items_center()
+                                                .child(
+                                                    div()
+                                                        .w(px(44.))
+                                                        .h_full()
+                                                        .flex_shrink_0()
+                                                        .px_2()
+                                                        .flex()
+                                                        .items_center()
+                                                        .border_r_1()
+                                                        .border_color(rgb(0x1f1f23))
+                                                        .text_xs()
+                                                        .text_color(rgb(TEXT_MUTED))
+                                                        .child((offset + r_idx + 1).to_string()),
+                                                )
+                                                .children(row.iter().enumerate().map(
+                                                    |(c_idx, cell)| {
+                                                        let col_w = col_widths
+                                                            .get(c_idx)
+                                                            .copied()
+                                                            .unwrap_or(140.0);
+                                                        let pending =
+                                                            tab.pending_edits.get(&(r_idx, c_idx));
+                                                        let is_dirty = pending.is_some();
+                                                        let (is_null, preview) = match pending {
+                                                            Some(edit) => match &edit.new_value {
+                                                                Some(s) => (false, preview_str(s)),
+                                                                None => (true, "NULL".into()),
+                                                            },
+                                                            None => (
+                                                                matches!(cell, CellValue::Null),
+                                                                format_cell_preview(cell),
+                                                            ),
+                                                        };
+                                                        let selected =
+                                                            tab.selected_cell == Some((r_idx, c_idx));
+                                                        let is_editing =
+                                                            this.editing_cell == Some((r_idx, c_idx));
+                                                        div()
+                                                            .id(("cell", r_idx * 1000 + c_idx))
+                                                            .w(px(col_w))
+                                                            .h_full()
+                                                            .flex_shrink_0()
+                                                            .px_2()
+                                                            .flex()
+                                                            .items_center()
+                                                            .overflow_hidden()
+                                                            .border_r_1()
+                                                            .border_color(rgb(0x1f1f23))
+                                                            .cursor_pointer()
+                                                            .bg(if is_dirty {
+                                                                rgba(0xf59e0b2a)
+                                                            } else if selected {
+                                                                rgba(0x0ea5e928)
+                                                            } else {
+                                                                rgba(0x00000000)
+                                                            })
+                                                            .on_click(cx.listener(
+                                                                move |this,
+                                                                      ev: &ClickEvent,
+                                                                      window,
+                                                                      cx| {
+                                                                    if this.editing_cell
+                                                                        == Some((r_idx, c_idx))
+                                                                    {
+                                                                        return;
+                                                                    }
+                                                                    this.tabs[this.active_tab_idx]
+                                                                        .selected_cell =
+                                                                        Some((r_idx, c_idx));
+                                                                    if ev.click_count() >= 2 {
+                                                                        this.start_inline_edit(
+                                                                            r_idx, c_idx, window,
+                                                                            cx,
+                                                                        );
+                                                                    } else {
+                                                                        cx.notify();
+                                                                    }
+                                                                },
+                                                            ))
+                                                            .when(is_editing, |el| {
+                                                                el.px_0p5().child(
+                                                                    Input::new(&this.inline_input)
+                                                                        .small()
+                                                                        .w_full(),
+                                                                )
+                                                            })
+                                                            .when(!is_editing, |el| {
+                                                                el.child(
+                                                                    div()
+                                                                        .w_full()
+                                                                        .whitespace_nowrap()
+                                                                        .overflow_hidden()
+                                                                        .text_ellipsis()
+                                                                        .text_xs()
+                                                                        .text_color(rgb(
+                                                                            if is_dirty {
+                                                                                AMBER
+                                                                            } else if is_null {
+                                                                                TEXT_MUTED
+                                                                            } else {
+                                                                                TEXT_MAIN
+                                                                            },
+                                                                        ))
+                                                                        .child(preview),
+                                                                )
+                                                            })
+                                                    },
+                                                )),
+                                        );
+                                    items.push(el);
+                                }
+                                items
+                            }),
+                        )
+                        .track_scroll(&self.grid_v_scroll)
+                        .flex_1()
+                        .min_h_0()
+                        .w_full(),
+                    )
+                    // Visible vertical & horizontal scrollbars
+                    .child(Scrollbar::vertical(&self.grid_v_scroll))
+                    .child(Scrollbar::horizontal(&self.grid_h_scroll)),
+            )
+            // Cell Inspector
+            .children(inspector.map(|(r_idx, c_idx, col_name, pretty)| {
+                let copy_val = pretty.clone();
+                div()
+                    .h(px(120.))
+                    .border_t_1()
+                    .border_color(rgb(BORDER))
+                    .bg(rgb(BG_PANEL))
+                    .p_2()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(SKY))
+                                    .child(format!("Inspecteur : {col_name}")),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap_1()
+                                    .when(can_edit, |el| {
+                                        el.child(
+                                            Button::new("btn-edit-cell")
+                                                .small()
+                                                .label("Éditer")
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.start_inline_edit(
+                                                            r_idx, c_idx, window, cx,
+                                                        );
+                                                    },
+                                                )),
+                                        )
+                                        .child(
+                                            Button::new("btn-null-cell")
+                                                .small()
+                                                .label("Mettre NULL")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.editing_cell = None;
+                                                    this.stage_cell_edit(r_idx, c_idx, None, cx);
+                                                })),
+                                        )
+                                    })
+                                    .child(
+                                        Button::new("btn-copy-cell")
+                                            .small()
+                                            .label("Copier")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    copy_val.clone(),
+                                                ));
+                                                this.toast = Some("Cellule copiée !".into());
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("btn-close-insp")
+                                            .small()
+                                            .label("✕")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.tabs[this.active_tab_idx].selected_cell = None;
+                                                cx.notify();
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("insp-scroll")
+                            .flex_1()
+                            .overflow_y_scroll()
+                            .text_xs()
+                            .text_color(rgb(TEXT_MAIN))
+                            .child(pretty),
+                    )
+            }))
+            .into_any_element()
+    }
+
+    fn render_history(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .w(px(340.))
+            .h_full()
+            .bg(rgb(BG_PANEL))
+            .border_l_1()
+            .border_color(rgb(BORDER))
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .px_3()
+                    .py_2()
+                    .border_b_1()
+                    .border_color(rgb(BORDER))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(TEXT_MAIN))
+                            .child(format!("Historique ({})", self.history_entries.len())),
+                    )
+                    .child(
+                        Button::new("btn-clear-hist")
+                            .small()
+                            .label("Vider")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let _ = history::clear_history();
+                                this.history_entries.clear();
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .id("hist-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .p_2()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .children(self.history_entries.iter().enumerate().map(|(i, entry)| {
+                        let sql_load = entry.sql.clone();
+                        div()
+                            .id(("hist", i))
+                            .p_2()
+                            .rounded_md()
+                            .bg(rgb(BG_APP))
+                            .border_1()
+                            .border_color(rgb(BORDER))
+                            .cursor_pointer()
+                            .hover(|s| s.border_color(rgb(SKY)))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.tabs[this.active_tab_idx].sql = sql_load.clone();
+                                this.load_active_tab_into_editor(window, cx);
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .justify_between()
+                                    .text_xs()
+                                    .text_color(rgb(TEXT_MUTED))
+                                    .child(entry.connection_name.clone())
+                                    .child(if entry.error.is_some() {
+                                        "Erreur".to_string()
+                                    } else {
+                                        format!(
+                                            "{} ligne(s) · {} ms",
+                                            entry.row_count.unwrap_or(0),
+                                            entry.elapsed_ms
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .mt_1()
+                                    .text_xs()
+                                    .text_color(rgb(TEXT_MAIN))
+                                    .child(entry.sql.clone()),
+                            )
+                    })),
+            )
+    }
+}
+
+impl Render for QueryDeckGpui {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let active_tab = &self.tabs[self.active_tab_idx];
+        let status_left = if active_tab.loading {
+            "Exécution en cours…".to_string()
+        } else if let Some(res) = &active_tab.result {
+            format!("{} ligne(s) · {} ms", res.rows.len(), res.elapsed_ms)
+        } else {
+            "Prêt".to_string()
+        };
+
+        div()
+            .relative()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(BG_APP))
+            .text_color(rgb(TEXT_MAIN))
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(|this, _: &RunQuery, _, cx| {
+                this.run_active_query(cx);
+            }))
+            .on_action(cx.listener(|this, _: &NewTab, window, cx| {
+                this.add_tab(None, String::new(), window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &CloseTab, window, cx| {
+                this.close_tab(this.active_tab_idx, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &CancelEdit, _, cx| {
+                this.finish_inline_edit(false, cx);
+            }))
+            .child(self.render_header(cx))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_row()
+                    .child(self.render_sidebar(cx))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .min_h_0()
+                            .flex()
+                            .flex_col()
+                            // Tabs bar
+                            .child(
+                                div()
+                                    .px_2()
+                                    .pt_1p5()
+                                    .bg(rgb(BG_HEADER))
+                                    .border_b_1()
+                                    .border_color(rgb(BORDER))
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .children(self.tabs.iter().enumerate().map(|(i, tab)| {
+                                        let selected = i == self.active_tab_idx;
+                                        div()
+                                            .id(("tab", i))
+                                            .px_3()
+                                            .py_1()
+                                            .rounded_t_md()
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .bg(rgb(if selected { BG_APP } else { BG_HEADER }))
+                                            .border_t_1()
+                                            .border_l_1()
+                                            .border_r_1()
+                                            .border_color(rgb(if selected {
+                                                BORDER
+                                            } else {
+                                                BG_HEADER
+                                            }))
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.switch_tab(i, window, cx);
+                                            }))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(rgb(if selected {
+                                                        TEXT_MAIN
+                                                    } else {
+                                                        TEXT_SUB
+                                                    }))
+                                                    .child(if tab.loading {
+                                                        format!("● {}", tab.title)
+                                                    } else {
+                                                        tab.title.clone()
+                                                    }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id(("tab-close", i))
+                                                    .px_1()
+                                                    .text_xs()
+                                                    .text_color(rgb(TEXT_MUTED))
+                                                    .hover(|s| s.text_color(rgb(TEXT_MAIN)))
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.close_tab(i, window, cx);
+                                                        },
+                                                    ))
+                                                    .child("✕"),
+                                            )
+                                    }))
+                                    .child(
+                                        Button::new("tab-add").small().label("+").on_click(
+                                            cx.listener(|this, _, window, cx| {
+                                                this.add_tab(None, String::new(), window, cx);
+                                            }),
+                                        ),
+                                    ),
+                            )
+                            // Global error
+                            .children(self.global_error.clone().map(|err| {
+                                div()
+                                    .px_3()
+                                    .py_1p5()
+                                    .bg(rgba(0x7f1d1d66))
+                                    .border_b_1()
+                                    .border_color(rgb(RED))
+                                    .flex()
+                                    .justify_between()
+                                    .text_xs()
+                                    .text_color(rgb(RED))
+                                    .child(err)
+                                    .child(
+                                        Button::new("err-dismiss").small().label("✕").on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                this.global_error = None;
+                                                cx.notify();
+                                            }),
+                                        ),
+                                    )
+                            }))
+                            // Code Editor (compact 130px, collapsible)
+                            .when(self.show_editor, |el| {
+                                el.child(
+                                    div()
+                                        .h(px(130.))
+                                        .w_full()
+                                        .flex_shrink_0()
+                                        .border_b_1()
+                                        .border_color(rgb(BORDER))
+                                        .child(
+                                            Editor::new(&self.editor_state)
+                                                .h_full()
+                                                .bordered(false),
+                                        ),
+                                )
+                            })
+                            // Results
+                            .child(self.render_results(cx)),
+                    )
+                    .when(self.show_history, |el| el.child(self.render_history(cx))),
+            )
+            // Status bar
+            .child(
+                div()
+                    .h(px(26.))
+                    .px_3()
+                    .bg(rgb(BG_HEADER))
+                    .border_t_1()
+                    .border_color(rgb(BORDER))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .text_xs()
+                    .text_color(rgb(TEXT_MUTED))
+                    .child(
+                        div()
+                            .flex()
+                            .gap_3()
+                            .child(status_left)
+                            .children(self.toast.clone().map(|t| {
+                                div().text_color(rgb(EMERALD)).child(t)
+                            })),
+                    )
+                    .child(format!(
+                        "QueryDeck GPUI v0.1.0 · {} onglet(s) · Full Rust GPU",
+                        self.tabs.len()
+                    )),
+            )
+            .children(self.conn_modal.as_ref().map(|modal| {
+                render_conn_modal(
+                    modal,
+                    cx,
+                    |this, cx| {
+                        this.conn_modal = None;
+                        cx.notify();
+                    },
+                    |this, env, cx| {
+                        if let Some(m) = &mut this.conn_modal {
+                            m.environment = env;
+                        }
+                        cx.notify();
+                    },
+                    |this, cx| {
+                        if let Some(m) = &mut this.conn_modal {
+                            m.ssh_enabled = !m.ssh_enabled;
+                        }
+                        cx.notify();
+                    },
+                    |this, cx| this.test_modal_connection(cx),
+                    |this, connect_now, cx| this.save_modal_connection(connect_now, cx),
+                )
+            }))
+    }
+}
+
+fn format_sql_literal(cell: &CellValue) -> String {
+    match cell {
+        CellValue::Null => "NULL".into(),
+        CellValue::Bool(b) => if *b { "TRUE" } else { "FALSE" }.into(),
+        CellValue::Int(i) => i.to_string(),
+        CellValue::UInt(u) => u.to_string(),
+        CellValue::Float(f) => f.to_string(),
+        CellValue::Decimal(s) => s.clone(),
+        CellValue::Text(s)
+        | CellValue::Json(s)
+        | CellValue::Date(s)
+        | CellValue::Timestamp(s) => format!("'{}'", s.replace('\'', "''")),
+        CellValue::Bytes(n) => format!("/* BLOB {n} B */"),
+    }
+}
+
+fn format_update_sql(req: &CellUpdateRequest) -> String {
+    let db = req.database.replace('`', "``");
+    let tbl = req.table.replace('`', "``");
+    let col = req.column.replace('`', "``");
+    let set_val = match &req.new_value {
+        Some(v) => format!("'{}'", v.replace('\'', "''")),
+        None => "NULL".into(),
+    };
+    let where_clause = req
+        .primary_keys
+        .iter()
+        .map(|(k, v)| {
+            let kq = k.replace('`', "``");
+            if matches!(v, CellValue::Null) {
+                format!("`{kq}` IS NULL")
+            } else {
+                format!("`{kq}` = {}", format_sql_literal(v))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" AND ");
+    format!("UPDATE `{db}`.`{tbl}` SET `{col}` = {set_val} WHERE {where_clause} LIMIT 1;")
+}
+
+fn detect_editable_table(
+    sql: &str,
+    active_db: &str,
+    schema: Option<&SchemaTree>,
+    result: &QueryResult,
+) -> Option<EditTarget> {
+    let upper = sql.to_ascii_uppercase();
+    if !upper.trim_start().starts_with("SELECT")
+        || upper.contains(" JOIN ")
+        || upper.contains(" UNION ")
+        || upper.contains(" GROUP BY ")
+    {
+        return None;
+    }
+
+    let from_pos = upper.find(" FROM ")?;
+    let after_from = sql[from_pos + 6..].trim_start();
+    let token_end = after_from
+        .find(|c: char| c.is_whitespace() || c == ';' || c == ',')
+        .unwrap_or(after_from.len());
+    let raw_target = &after_from[..token_end];
+    if raw_target.is_empty() {
+        return None;
+    }
+
+    let unquote = |s: &str| s.trim().trim_matches('`').trim_matches('"').to_string();
+    let (db, table) = match raw_target.split_once('.') {
+        Some((d, t)) => (unquote(d), unquote(t)),
+        None => (active_db.to_string(), unquote(raw_target)),
+    };
+    if db.is_empty() || table.is_empty() {
+        return None;
+    }
+
+    let schema = schema?;
+    let table_meta = schema
+        .tables
+        .iter()
+        .find(|t| t.name.eq_ignore_ascii_case(&table))?;
+    let pks: Vec<String> = table_meta
+        .columns
+        .iter()
+        .filter(|c| c.is_primary_key)
+        .map(|c| c.name.clone())
+        .collect();
+    if pks.is_empty() {
+        return None;
+    }
+
+    // Ensure every PK column is present in the SELECT result
+    let all_pks_present = pks
+        .iter()
+        .all(|pk| result.columns.iter().any(|c| c.name == *pk));
+    if !all_pks_present {
+        return None;
+    }
+
+    Some(EditTarget {
+        database: db,
+        table: table_meta.name.clone(),
+        primary_keys: pks,
+    })
+}
+
+fn env_badge(env: &EnvironmentTag) -> (&'static str, u32) {
+    match env {
+        EnvironmentTag::Local => ("LOCAL", TEXT_SUB),
+        EnvironmentTag::Dev => ("DEV", SKY),
+        EnvironmentTag::Staging => ("STAGING", AMBER),
+        EnvironmentTag::Prod => ("PROD", RED),
+    }
+}
+
+fn smart_col_width(name: &str, type_name: &str) -> f32 {
+    let min_from_name = (name.len() as f32 * 7.5 + 28.0).clamp(72.0, 220.0);
+    let base: f32 = match type_name.to_ascii_uppercase().as_str() {
+        "BIT" | "BOOL" | "BOOLEAN" | "TINYINT" => 78.0,
+        "SMALLINT" | "INT" | "MEDIUMINT" | "BIGINT" | "INT UNSIGNED" | "BIGINT UNSIGNED" => 96.0,
+        "FLOAT" | "DOUBLE" | "DECIMAL" | "NEWDECIMAL" => 110.0,
+        "DATE" => 106.0,
+        "DATETIME" | "TIMESTAMP" => 158.0,
+        _ => 170.0,
+    };
+    base.max(min_from_name)
+}
+
+fn format_cell_preview(cell: &CellValue) -> String {
+    preview_str(&format_cell(cell))
+}
+
+fn preview_str(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(124));
+    for (i, ch) in raw.chars().enumerate() {
+        if i >= 120 {
+            out.push('…');
+            break;
+        }
+        match ch {
+            '\n' | '\r' | '\t' => out.push(' '),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn format_cell(cell: &CellValue) -> String {
+    match cell {
+        CellValue::Null => "NULL".into(),
+        CellValue::Bool(b) => if *b { "true" } else { "false" }.into(),
+        CellValue::Int(i) => i.to_string(),
+        CellValue::UInt(u) => u.to_string(),
+        CellValue::Float(f) => f.to_string(),
+        CellValue::Decimal(s)
+        | CellValue::Text(s)
+        | CellValue::Json(s)
+        | CellValue::Date(s)
+        | CellValue::Timestamp(s) => s.clone(),
+        CellValue::Bytes(n) => format!("<BLOB {n} B>"),
+    }
+}
+
+fn try_pretty_json(raw: &str) -> Option<String> {
+    let t = raw.trim();
+    if !t.starts_with('{') && !t.starts_with('[') {
+        return None;
+    }
+    serde_json::from_str::<serde_json::Value>(t)
+        .ok()
+        .and_then(|v| serde_json::to_string_pretty(&v).ok())
+}
+
+fn result_to_csv(result: &QueryResult) -> String {
+    let esc = |s: &str| {
+        if s.contains(',') || s.contains('"') || s.contains('\n') || s.contains('\r') {
+            format!("\"{}\"", s.replace('"', "\"\""))
+        } else {
+            s.to_string()
+        }
+    };
+    let mut lines = Vec::with_capacity(result.rows.len() + 1);
+    lines.push(
+        result
+            .columns
+            .iter()
+            .map(|c| esc(&c.name))
+            .collect::<Vec<_>>()
+            .join(","),
+    );
+    for row in &result.rows {
+        lines.push(
+            row.iter()
+                .map(|c| match c {
+                    CellValue::Null => String::new(),
+                    other => esc(&format_cell(other)),
+                })
+                .collect::<Vec<_>>()
+                .join(","),
+        );
+    }
+    lines.join("\r\n")
+}
+
+fn main() {
+    gpui_kit::application().run(|cx| {
+        gpui_kit::init(cx);
+        Theme::change(ThemeMode::Dark, None, cx);
+
+        cx.bind_keys([
+            KeyBinding::new("ctrl-enter", RunQuery, None),
+            KeyBinding::new("ctrl-t", NewTab, None),
+            KeyBinding::new("ctrl-w", CloseTab, None),
+            KeyBinding::new("escape", CancelEdit, None),
+        ]);
+
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                None,
+                size(px(1280.), px(820.)),
+                cx,
+            ))),
+            titlebar: Some(TitlebarOptions {
+                title: Some("QueryDeck GPUI".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        gpui_kit::open_window(options, cx, |window, cx| {
+            cx.new(|cx| QueryDeckGpui::new(window, cx))
+        })
+        .expect("failed to open QueryDeck GPUI window");
+    });
+}

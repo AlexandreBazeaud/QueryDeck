@@ -1,0 +1,14 @@
+# Rust
+/target
+**/*.rs.bk
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Local data / env
+.env
+.env.local
+docker/data/
