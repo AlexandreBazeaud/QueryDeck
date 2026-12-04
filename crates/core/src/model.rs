@@ -169,3 +169,18 @@ pub struct CellUpdateRequest {
     /// `None` sets SQL NULL; `Some(val)` binds the string value.
     pub new_value: Option<String>,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RowInsertRequest {
+    pub database: String,
+    pub table: String,
+    /// Only columns with values to insert (`None` = explicit SQL NULL).
+    pub values: Vec<(String, Option<String>)>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RowDeleteRequest {
+    pub database: String,
+    pub table: String,
+    pub primary_keys: Vec<(String, CellValue)>,
+}

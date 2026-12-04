@@ -12,7 +12,8 @@ use crate::driver::DatabaseDriver;
 use crate::error::{CoreError, CoreResult};
 use crate::model::{
     CellUpdateRequest, CellValue, ColumnMeta, ConnectionConfig, DatabaseMeta, DbEngine,
-    QueryResult, ResultColumn, SchemaTree, ServerInfo, TableMeta, TablePageResult,
+    QueryResult, ResultColumn, RowDeleteRequest, RowInsertRequest, SchemaTree, ServerInfo,
+    TableMeta, TablePageResult,
 };
 use crate::tunnel::SshTunnel;
 
@@ -394,6 +395,85 @@ impl DatabaseDriver for MariaDbDriver {
             }
         }
 
+        let done = q.execute(&self.pool).await?;
+        Ok(done.rows_affected())
+    }
+
+    async fn insert_row(&self, req: &RowInsertRequest) -> CoreResult<u64> {
+        let db_q = quote_ident(&req.database);
+        let tbl_q = quote_ident(&req.table);
+
+        if req.values.is_empty() {
+            let sql = format!("INSERT INTO {db_q}.{tbl_q} () VALUES ()");
+            let done = sqlx::query(&sql).execute(&self.pool).await?;
+            return Ok(done.rows_affected());
+        }
+
+        let cols: Vec<String> = req.values.iter().map(|(c, _)| quote_ident(c)).collect();
+        let placeholders: Vec<&str> = req
+            .values
+            .iter()
+            .map(|(_, v)| if v.is_some() { "?" } else { "NULL" })
+            .collect();
+
+        let sql = format!(
+            "INSERT INTO {db_q}.{tbl_q} ({}) VALUES ({})",
+            cols.join(", "),
+            placeholders.join(", ")
+        );
+        let mut q = sqlx::query(&sql);
+        for (_, val) in &req.values {
+            if let Some(s) = val {
+                q = q.bind(s);
+            }
+        }
+        let done = q.execute(&self.pool).await?;
+        Ok(done.rows_affected())
+    }
+
+    async fn delete_row(&self, req: &RowDeleteRequest) -> CoreResult<u64> {
+        if req.primary_keys.is_empty() {
+            return Err(CoreError::InvalidConfig(
+                "Suppression impossible : cette table n'a pas de clé primaire.".into(),
+            ));
+        }
+
+        let db_q = quote_ident(&req.database);
+        let tbl_q = quote_ident(&req.table);
+        let mut where_parts = Vec::with_capacity(req.primary_keys.len());
+        for (pk_col, pk_val) in &req.primary_keys {
+            let pk_q = quote_ident(pk_col);
+            if matches!(pk_val, CellValue::Null) {
+                where_parts.push(format!("{pk_q} IS NULL"));
+            } else {
+                where_parts.push(format!("{pk_q} = ?"));
+            }
+        }
+
+        let sql = format!(
+            "DELETE FROM {db_q}.{tbl_q} WHERE {} LIMIT 1",
+            where_parts.join(" AND ")
+        );
+        let mut q = sqlx::query(&sql);
+        for (_, pk_val) in &req.primary_keys {
+            match pk_val {
+                CellValue::Null => {}
+                CellValue::Bool(b) => q = q.bind(*b),
+                CellValue::Int(i) => q = q.bind(*i),
+                CellValue::UInt(u) => q = q.bind(*u),
+                CellValue::Float(f) => q = q.bind(*f),
+                CellValue::Decimal(s)
+                | CellValue::Text(s)
+                | CellValue::Json(s)
+                | CellValue::Date(s)
+                | CellValue::Timestamp(s) => q = q.bind(s),
+                CellValue::Bytes(_) => {
+                    return Err(CoreError::InvalidConfig(
+                        "Clé primaire binaire non supportée.".into(),
+                    ));
+                }
+            }
+        }
         let done = q.execute(&self.pool).await?;
         Ok(done.rows_affected())
     }

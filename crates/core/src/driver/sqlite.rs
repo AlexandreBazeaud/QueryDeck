@@ -9,7 +9,8 @@ use crate::driver::DatabaseDriver;
 use crate::error::{CoreError, CoreResult};
 use crate::model::{
     CellUpdateRequest, CellValue, ColumnMeta, ConnectionConfig, DatabaseMeta, DbEngine,
-    QueryResult, ResultColumn, SchemaTree, ServerInfo, TableMeta, TablePageResult,
+    QueryResult, ResultColumn, RowDeleteRequest, RowInsertRequest, SchemaTree, ServerInfo,
+    TableMeta, TablePageResult,
 };
 
 pub struct SqliteDriver {
@@ -286,6 +287,80 @@ impl DatabaseDriver for SqliteDriver {
             }
         }
 
+        let done = q.execute(&self.pool).await?;
+        Ok(done.rows_affected())
+    }
+
+    async fn insert_row(&self, req: &RowInsertRequest) -> CoreResult<u64> {
+        let tbl_q = quote_sqlite(&req.table);
+
+        if req.values.is_empty() {
+            let sql = format!("INSERT INTO {tbl_q} DEFAULT VALUES");
+            let done = sqlx::query(&sql).execute(&self.pool).await?;
+            return Ok(done.rows_affected());
+        }
+
+        let cols: Vec<String> = req.values.iter().map(|(c, _)| quote_sqlite(c)).collect();
+        let placeholders: Vec<&str> = req
+            .values
+            .iter()
+            .map(|(_, v)| if v.is_some() { "?" } else { "NULL" })
+            .collect();
+
+        let sql = format!(
+            "INSERT INTO {tbl_q} ({}) VALUES ({})",
+            cols.join(", "),
+            placeholders.join(", ")
+        );
+        let mut q = sqlx::query(&sql);
+        for (_, val) in &req.values {
+            if let Some(s) = val {
+                q = q.bind(s);
+            }
+        }
+        let done = q.execute(&self.pool).await?;
+        Ok(done.rows_affected())
+    }
+
+    async fn delete_row(&self, req: &RowDeleteRequest) -> CoreResult<u64> {
+        if req.primary_keys.is_empty() {
+            return Err(CoreError::InvalidConfig(
+                "Suppression impossible : cette table n'a pas de clé primaire.".into(),
+            ));
+        }
+
+        let tbl_q = quote_sqlite(&req.table);
+        let mut where_parts = Vec::with_capacity(req.primary_keys.len());
+        for (pk_col, pk_val) in &req.primary_keys {
+            let pk_q = quote_sqlite(pk_col);
+            if matches!(pk_val, CellValue::Null) {
+                where_parts.push(format!("{pk_q} IS NULL"));
+            } else {
+                where_parts.push(format!("{pk_q} = ?"));
+            }
+        }
+
+        let sql = format!("DELETE FROM {tbl_q} WHERE {}", where_parts.join(" AND "));
+        let mut q = sqlx::query(&sql);
+        for (_, pk_val) in &req.primary_keys {
+            match pk_val {
+                CellValue::Null => {}
+                CellValue::Bool(b) => q = q.bind(*b),
+                CellValue::Int(i) => q = q.bind(*i),
+                CellValue::UInt(u) => q = q.bind(*u as i64),
+                CellValue::Float(f) => q = q.bind(*f),
+                CellValue::Decimal(s)
+                | CellValue::Text(s)
+                | CellValue::Json(s)
+                | CellValue::Date(s)
+                | CellValue::Timestamp(s) => q = q.bind(s),
+                CellValue::Bytes(_) => {
+                    return Err(CoreError::InvalidConfig(
+                        "Clé primaire binaire non supportée.".into(),
+                    ));
+                }
+            }
+        }
         let done = q.execute(&self.pool).await?;
         Ok(done.rows_affected())
     }

@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod conn_modal;
+mod row_modal;
 mod sql_editor;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -19,8 +20,13 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use querydeck_core::driver::{self, DatabaseDriver};
 use querydeck_core::{
-    history, storage, CellUpdateRequest, CellValue, ConnectionConfig, DatabaseMeta, DbEngine,
-    EnvironmentTag, QueryHistoryEntry, QueryResult, SchemaTree, ServerInfo, TablePageResult,
+    history, storage, CellUpdateRequest, CellValue, ColumnMeta, ConnectionConfig, DatabaseMeta,
+    DbEngine, EnvironmentTag, QueryHistoryEntry, QueryResult, RowDeleteRequest, SchemaTree,
+    ServerInfo, TablePageResult,
+};
+use row_modal::{
+    format_delete_sql, format_insert_sql, render_insert_row_modal, result_to_json,
+    result_to_sql_inserts, InsertRowModalState,
 };
 use sql_editor::{
     extract_statement_at_cursor, format_sql, SqlCompletionProvider, SqlHighlighter,
@@ -130,9 +136,12 @@ struct QueryDeckGpui {
     history_entries: Vec<QueryHistoryEntry>,
     toast: Option<String>,
     conn_modal: Option<ConnModalState>,
+    insert_modal: Option<InsertRowModalState>,
+    pending_delete: Option<RowDeleteRequest>,
 
     editor_state: Entity<EditorState>,
     table_filter_state: Entity<InputState>,
+    result_filter_state: Entity<InputState>,
     inline_input: Entity<InputState>,
     editing_cell: Option<(usize, usize)>,
     committing_edits: bool,
@@ -168,6 +177,8 @@ impl QueryDeckGpui {
         });
         let table_filter_state =
             cx.new(|cx| InputState::new(window, cx).placeholder("Filtrer les tables…"));
+        let result_filter_state =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Filtrer les résultats…"));
         let inline_input = cx.new(|cx| InputState::new(window, cx));
 
         let inline_sub = cx.subscribe_in(&inline_input, window, |this, _, ev, _window, cx| {
@@ -208,8 +219,11 @@ impl QueryDeckGpui {
             history_entries,
             toast: None,
             conn_modal: None,
+            insert_modal: None,
+            pending_delete: None,
             editor_state,
             table_filter_state,
+            result_filter_state,
             inline_input,
             editing_cell: None,
             committing_edits: false,
@@ -227,6 +241,287 @@ impl QueryDeckGpui {
                 .as_ref()
                 .map(|et| !et.primary_keys.is_empty())
                 .unwrap_or(false)
+    }
+
+    fn open_insert_row_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let tab = &self.tabs[self.active_tab_idx];
+        let Some(et) = tab.edit_target.clone() else {
+            return;
+        };
+        let columns: Vec<ColumnMeta> = self
+            .schema
+            .as_ref()
+            .and_then(|s| s.tables.iter().find(|t| t.name.eq_ignore_ascii_case(&et.table)))
+            .map(|t| t.columns.clone())
+            .unwrap_or_else(|| {
+                tab.result
+                    .as_ref()
+                    .map(|r| {
+                        r.columns
+                            .iter()
+                            .map(|c| ColumnMeta {
+                                name: c.name.clone(),
+                                data_type: c.type_name.clone(),
+                                nullable: true,
+                                is_primary_key: et.primary_keys.contains(&c.name),
+                                default_value: None,
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            });
+
+        self.insert_modal = Some(InsertRowModalState::new(
+            et.database,
+            et.table,
+            &columns,
+            window,
+            cx,
+        ));
+        cx.notify();
+    }
+
+    fn submit_insert_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(drv), Some(conn)) = (self.driver.clone(), self.active_connection.clone()) else {
+            return;
+        };
+        let Some(modal) = &mut self.insert_modal else {
+            return;
+        };
+        if modal.submitting {
+            return;
+        }
+        let req = modal.build_request(cx);
+        let sql_log = format_insert_sql(&req);
+        modal.submitting = true;
+        modal.error = None;
+        let tab_idx = self.active_tab_idx;
+        let table_ctx = self.tabs[tab_idx].table_ctx.clone();
+        cx.notify();
+
+        let rt = self.rt.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let outcome = rt
+                .spawn(async move {
+                    let start = Instant::now();
+                    match drv.insert_row(&req).await {
+                        Ok(affected) => {
+                            let _ = history::record_history(
+                                conn.id,
+                                conn.name,
+                                Some(req.database),
+                                sql_log,
+                                start.elapsed().as_millis() as u64,
+                                Some(affected as usize),
+                                None,
+                            );
+                            Ok(affected)
+                        }
+                        Err(e) => {
+                            let err_str = e.to_string();
+                            let _ = history::record_history(
+                                conn.id,
+                                conn.name,
+                                Some(req.database),
+                                sql_log,
+                                start.elapsed().as_millis() as u64,
+                                None,
+                                Some(err_str.clone()),
+                            );
+                            Err(err_str)
+                        }
+                    }
+                })
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()));
+
+            let _ = this.update_in(cx, |app, window, cx| {
+                app.history_entries = history::list_history(100).unwrap_or_default();
+                match outcome {
+                    Ok(affected) => {
+                        app.insert_modal = None;
+                        app.toast = Some(format!(
+                            "Ligne insérée ({affected} ligne affectée · logué dans Historique)"
+                        ));
+                        if let Some(tc) = table_ctx {
+                            app.load_table_page(
+                                tab_idx,
+                                tc.database,
+                                tc.table,
+                                tc.page,
+                                tc.page_size,
+                                tc.order_col,
+                                tc.order_asc,
+                                window,
+                                cx,
+                            );
+                        } else {
+                            app.run_active_query(cx);
+                        }
+                    }
+                    Err(e) => {
+                        if let Some(m) = &mut app.insert_modal {
+                            m.submitting = false;
+                            m.error = Some(e);
+                        }
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn prepare_delete_selected_row(&mut self, cx: &mut Context<Self>) {
+        let tab = &self.tabs[self.active_tab_idx];
+        let (Some((r_idx, _)), Some(res), Some(et)) =
+            (tab.selected_cell, &tab.result, &tab.edit_target)
+        else {
+            return;
+        };
+        let Some(row) = res.rows.get(r_idx) else {
+            return;
+        };
+        let mut pks = Vec::with_capacity(et.primary_keys.len());
+        for pk_name in &et.primary_keys {
+            if let Some(c_idx) = res.columns.iter().position(|c| &c.name == pk_name) {
+                if let Some(val) = row.get(c_idx) {
+                    pks.push((pk_name.clone(), val.clone()));
+                }
+            }
+        }
+        if pks.is_empty() {
+            return;
+        }
+        self.pending_delete = Some(RowDeleteRequest {
+            database: et.database.clone(),
+            table: et.table.clone(),
+            primary_keys: pks,
+        });
+        cx.notify();
+    }
+
+    fn confirm_delete_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(drv), Some(conn), Some(req)) = (
+            self.driver.clone(),
+            self.active_connection.clone(),
+            self.pending_delete.take(),
+        ) else {
+            return;
+        };
+        let sql_log = format_delete_sql(&req);
+        let tab_idx = self.active_tab_idx;
+        let table_ctx = self.tabs[tab_idx].table_ctx.clone();
+        cx.notify();
+
+        let rt = self.rt.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let outcome = rt
+                .spawn(async move {
+                    let start = Instant::now();
+                    match drv.delete_row(&req).await {
+                        Ok(affected) => {
+                            let _ = history::record_history(
+                                conn.id,
+                                conn.name,
+                                Some(req.database),
+                                sql_log,
+                                start.elapsed().as_millis() as u64,
+                                Some(affected as usize),
+                                None,
+                            );
+                            Ok(affected)
+                        }
+                        Err(e) => {
+                            let err_str = e.to_string();
+                            let _ = history::record_history(
+                                conn.id,
+                                conn.name,
+                                Some(req.database),
+                                sql_log,
+                                start.elapsed().as_millis() as u64,
+                                None,
+                                Some(err_str.clone()),
+                            );
+                            Err(err_str)
+                        }
+                    }
+                })
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()));
+
+            let _ = this.update_in(cx, |app, window, cx| {
+                app.history_entries = history::list_history(100).unwrap_or_default();
+                match outcome {
+                    Ok(affected) => {
+                        app.toast = Some(format!(
+                            "DELETE exécuté ({affected} ligne supprimée · logué dans Historique)"
+                        ));
+                        if let Some(tc) = table_ctx {
+                            app.load_table_page(
+                                tab_idx,
+                                tc.database,
+                                tc.table,
+                                tc.page,
+                                tc.page_size,
+                                tc.order_col,
+                                tc.order_asc,
+                                window,
+                                cx,
+                            );
+                        } else {
+                            app.run_active_query(cx);
+                        }
+                    }
+                    Err(e) => {
+                        app.global_error = Some(e);
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn export_results_to_file(&mut self, ext: &'static str, cx: &mut Context<Self>) {
+        let tab = &self.tabs[self.active_tab_idx];
+        let Some(res) = &tab.result else {
+            return;
+        };
+        let table_name = tab
+            .edit_target
+            .as_ref()
+            .map(|et| et.table.clone())
+            .unwrap_or_else(|| tab.title.clone());
+        let content = match ext {
+            "csv" => result_to_csv(res),
+            "json" => result_to_json(res),
+            "sql" => result_to_sql_inserts(&table_name, res),
+            _ => return,
+        };
+        let suggested = format!("{table_name}.{ext}");
+        let start_dir = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+        let receiver = cx.prompt_for_new_path(&start_dir, Some(&suggested));
+
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(path))) = receiver.await {
+                let write_res = std::fs::write(&path, content);
+                let _ = this.update(cx, |app, cx| {
+                    match write_res {
+                        Ok(()) => {
+                            let fname = path
+                                .file_name()
+                                .map(|f| f.to_string_lossy().to_string())
+                                .unwrap_or_else(|| path.display().to_string());
+                            app.toast = Some(format!("Exporté : {fname}"));
+                        }
+                        Err(e) => app.global_error = Some(format!("Erreur export : {e}")),
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
     fn start_inline_edit(
@@ -437,6 +732,28 @@ impl QueryDeckGpui {
 
     fn refresh_saved_connections(&mut self) {
         self.saved_connections = storage::list_connections().unwrap_or_default();
+    }
+
+    fn browse_tnsnames_file(&mut self, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Choisir un fichier tnsnames.ora".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = receiver.await {
+                if let Some(path) = paths.into_iter().next() {
+                    let _ = this.update(cx, |app, cx| {
+                        if let Some(m) = &mut app.conn_modal {
+                            m.load_tns_from_path(path);
+                        }
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
     }
 
     fn test_modal_connection(&mut self, cx: &mut Context<Self>) {
@@ -1749,7 +2066,22 @@ impl QueryDeckGpui {
         let tctx = tab.table_ctx.clone();
         let can_edit = self.can_edit_active_tab();
         let pending_count = tab.pending_edits.len();
-        let row_count = result.rows.len();
+        let filter_q = self.result_filter_state.read(cx).value().trim().to_lowercase();
+        let visible_indices: Vec<usize> = if filter_q.is_empty() {
+            (0..result.rows.len()).collect()
+        } else {
+            result
+                .rows
+                .iter()
+                .enumerate()
+                .filter(|(_, row)| {
+                    row.iter()
+                        .any(|c| format_cell(c).to_lowercase().contains(&filter_q))
+                })
+                .map(|(i, _)| i)
+                .collect()
+        };
+        let visible_count = visible_indices.len();
         let col_widths: Vec<f32> = result
             .columns
             .iter()
@@ -1806,20 +2138,39 @@ impl QueryDeckGpui {
                                     })),
                             )
                             .child(format!(
-                                "{} ligne(s){} · {} ms",
-                                result.rows.len(),
+                                "{}{} ligne(s){} · {} ms",
+                                visible_count,
+                                if !filter_q.is_empty() {
+                                    format!(" / {}", result.rows.len())
+                                } else {
+                                    String::new()
+                                },
                                 tctx.as_ref()
                                     .and_then(|tc| tc.total_rows)
                                     .map(|t| format!(" (total : {t})"))
                                     .unwrap_or_default(),
                                 result.elapsed_ms
                             ))
-                            .when(can_edit && pending_count == 0, |el| {
+                            .child(div().w(px(160.)).child(Input::new(&self.result_filter_state).small()))
+                            .when(can_edit, |el| {
                                 el.child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(rgb(TEXT_MUTED))
-                                        .child("· Double-clic pour éditer"),
+                                    Button::new("btn-insert-row")
+                                        .small()
+                                        .label("+ Ligne")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.open_insert_row_modal(window, cx);
+                                        })),
+                                )
+                            })
+                            .when(can_edit && tab.selected_cell.is_some(), |el| {
+                                el.child(
+                                    Button::new("btn-delete-row")
+                                        .danger()
+                                        .small()
+                                        .label("Supprimer")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.prepare_delete_selected_row(cx);
+                                        })),
                                 )
                             }),
                     )
@@ -1939,19 +2290,27 @@ impl QueryDeckGpui {
                                     )
                             }))
                             .child(
-                                Button::new("btn-csv")
+                                Button::new("btn-export-csv")
                                     .small()
-                                    .label("Copier CSV")
+                                    .label("CSV")
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        if let Some(res) =
-                                            &this.tabs[this.active_tab_idx].result
-                                        {
-                                            cx.write_to_clipboard(ClipboardItem::new_string(
-                                                result_to_csv(res),
-                                            ));
-                                            this.toast = Some("CSV copié !".into());
-                                            cx.notify();
-                                        }
+                                        this.export_results_to_file("csv", cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("btn-export-json")
+                                    .small()
+                                    .label("JSON")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.export_results_to_file("json", cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("btn-export-sql")
+                                    .small()
+                                    .label("SQL")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.export_results_to_file("sql", cx);
                                     })),
                             ),
                     ),
@@ -1994,6 +2353,52 @@ impl QueryDeckGpui {
                         })),
                 )
             })
+            // Pending DELETE confirmation bar
+            .children(self.pending_delete.as_ref().map(|del_req| {
+                let sql_preview = format_delete_sql(del_req);
+                div()
+                    .px_3()
+                    .py_2()
+                    .bg(rgba(0x7f1d1d55))
+                    .border_b_1()
+                    .border_color(rgb(RED))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(rgb(RED))
+                            .child(sql_preview),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                Button::new("btn-confirm-delete")
+                                    .danger()
+                                    .small()
+                                    .label("Confirmer DELETE")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.confirm_delete_row(window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("btn-cancel-delete")
+                                    .small()
+                                    .label("Annuler")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.pending_delete = None;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+            }))
             // 2D Grid: sticky horizontal-scrolled header + GPU-virtualized vertical uniform_list
             // Normal mouse wheel = vertical; Shift+wheel / trackpad X / bottom scrollbar = horizontal.
             .child(
@@ -2145,7 +2550,7 @@ impl QueryDeckGpui {
                     .child(
                         uniform_list(
                             "grid-rows",
-                            row_count,
+                            visible_count,
                             cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
                                 let tab = &this.tabs[this.active_tab_idx];
                                 let Some(res) = &tab.result else {
@@ -2159,11 +2564,14 @@ impl QueryDeckGpui {
                                     .unwrap_or(0);
                                 let mut items = Vec::with_capacity(range.len());
 
-                                for r_idx in range {
+                                for vis_idx in range {
+                                    let Some(&r_idx) = visible_indices.get(vis_idx) else {
+                                        continue;
+                                    };
                                     let Some(row) = res.rows.get(r_idx) else {
                                         continue;
                                     };
-                                    let row_bg = if r_idx % 2 == 1 {
+                                    let row_bg = if vis_idx % 2 == 1 {
                                         BG_ROW_ALT
                                     } else {
                                         BG_APP
@@ -2776,6 +3184,9 @@ impl Render for QueryDeckGpui {
                                     input.set_value(def_port.to_string(), window, cx);
                                 });
                             }
+                            if eng == DbEngine::Oracle && !m.tns_loaded_once {
+                                m.load_default_tns();
+                            }
                         }
                         cx.notify();
                     },
@@ -2791,8 +3202,26 @@ impl Render for QueryDeckGpui {
                         }
                         cx.notify();
                     },
+                    |this, cx| this.browse_tnsnames_file(cx),
+                    |this, entry, window, cx| {
+                        if let Some(m) = &mut this.conn_modal {
+                            m.apply_tns_entry(&entry, window, cx);
+                        }
+                        cx.notify();
+                    },
                     |this, cx| this.test_modal_connection(cx),
                     |this, connect_now, cx| this.save_modal_connection(connect_now, cx),
+                )
+            }))
+            .children(self.insert_modal.as_ref().map(|modal| {
+                render_insert_row_modal(
+                    modal,
+                    cx,
+                    |this, cx| {
+                        this.insert_modal = None;
+                        cx.notify();
+                    },
+                    |this, window, cx| this.submit_insert_row(window, cx),
                 )
             }))
     }

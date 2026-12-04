@@ -2,6 +2,19 @@
 
 All notable changes to **QueryDeck** are documented in this file.
 
+## [v0.4.0] - 2026-12-04
+
+### Added
+- **Full Row CRUD in Results Grid** (across all 5 engines: MariaDB, PostgreSQL, SQLite, SQL Server, Oracle):
+  - **`+ Ligne` modal**: lists table columns with types, supports `NULL`/default values, displays a live SQL preview, executes parameterized `INSERT` statements, refreshes the grid, and logs executed SQL in **History**.
+  - **`Supprimer` row action**: highlights the selected row and shows a red confirmation bar (`Confirmer DELETE`) with exact `DELETE ... WHERE <PK>` SQL preview before execution, then logs the statement in **History**.
+- **Real-time Grid Quick Filter**: instant client-side filtering across all columns directly in the results toolbar (with `X / Y lignes` counter) without modifying or re-running the SQL query.
+- **Native File Export (`.csv`, `.json`, `.sql`)**:
+  - Dedicated `CSV`, `JSON`, and `SQL` (`INSERT INTO ...`) export buttons opening the native Windows Save File dialog, respecting the active quick filter.
+- **Oracle `tnsnames.ora` Assistant**:
+  - Automatically detects `tnsnames.ora` via `%TNS_ADMIN%`, `%ORACLE_HOME%\network\admin`, or `PATH` (Instant Client / `oci.dll` directories), with a **Parcourir…** file picker for custom locations.
+  - Parses standard `SERVICE_NAME`, `SID`, multi-alias (`A, B = ...`), comments, and multi-host RAC descriptors; clicking an alias in the Oracle connection modal auto-fills the connection fields in one click.
+
 ## [v0.3.0] - 2026-12-04
 
 ### Added

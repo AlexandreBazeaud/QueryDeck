@@ -1,10 +1,15 @@
+use std::path::PathBuf;
+
 use gpui_kit::base::Disableable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::Sizable as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use querydeck_core::{ConnectionConfig, DbEngine, EnvironmentTag, SshTunnelConfig};
+use querydeck_core::{
+    find_default_tnsnames, load_tnsnames_file, ConnectionConfig, DbEngine, EnvironmentTag,
+    SshTunnelConfig, TnsEntry,
+};
 
 const BG_APP: u32 = 0x09090b;
 const BG_PANEL: u32 = 0x18181b;
@@ -39,6 +44,12 @@ pub struct ConnModalState {
 
     pub testing: bool,
     pub test_result: Option<Result<String, String>>,
+
+    pub tns_path: Option<PathBuf>,
+    pub tns_entries: Vec<TnsEntry>,
+    pub tns_filter: Entity<InputState>,
+    pub tns_error: Option<String>,
+    pub tns_loaded_once: bool,
 }
 
 impl ConnModalState {
@@ -71,12 +82,17 @@ impl ConnModalState {
             }),
             testing: false,
             test_result: None,
+            tns_path: None,
+            tns_entries: Vec::new(),
+            tns_filter: cx.new(|cx| InputState::new(window, cx).placeholder("Filtrer les alias TNS…")),
+            tns_error: None,
+            tns_loaded_once: false,
         }
     }
 
     pub fn from_config(cfg: &ConnectionConfig, window: &mut Window, cx: &mut App) -> Self {
         let ssh = cfg.ssh_tunnel.as_ref();
-        Self {
+        let mut state = Self {
             editing_id: Some(cfg.id.clone()),
             has_password: cfg.has_password,
             engine: cfg.engine,
@@ -129,7 +145,77 @@ impl ConnModalState {
             }),
             testing: false,
             test_result: None,
+            tns_path: None,
+            tns_entries: Vec::new(),
+            tns_filter: cx.new(|cx| InputState::new(window, cx).placeholder("Filtrer les alias TNS…")),
+            tns_error: None,
+            tns_loaded_once: false,
+        };
+        if cfg.engine == DbEngine::Oracle {
+            state.load_default_tns();
         }
+        state
+    }
+
+    pub fn load_default_tns(&mut self) {
+        self.tns_loaded_once = true;
+        if let Some(path) = find_default_tnsnames() {
+            self.load_tns_from_path(path);
+        }
+    }
+
+    pub fn load_tns_from_path(&mut self, path: PathBuf) {
+        self.tns_loaded_once = true;
+        match load_tnsnames_file(&path) {
+            Ok(entries) => {
+                self.tns_path = Some(path);
+                self.tns_entries = entries;
+                self.tns_error = None;
+            }
+            Err(err) => {
+                self.tns_path = Some(path);
+                self.tns_entries.clear();
+                self.tns_error = Some(err);
+            }
+        }
+    }
+
+    pub fn apply_tns_entry(&mut self, entry: &TnsEntry, window: &mut Window, cx: &mut App) {
+        if self.editing_id.is_none() {
+            let alias = entry.alias.clone();
+            self.name.update(cx, |input, cx| {
+                input.set_value(alias, window, cx);
+            });
+        }
+
+        let port_str = entry.port.unwrap_or(1521).to_string();
+        self.port.update(cx, |input, cx| {
+            input.set_value(port_str, window, cx);
+        });
+
+        if !entry.is_multi_address {
+            if let (Some(host), Some(svc)) = (&entry.host, &entry.service_name) {
+                let h = host.clone();
+                let s = svc.clone();
+                self.host.update(cx, |input, cx| {
+                    input.set_value(h, window, cx);
+                });
+                self.database.update(cx, |input, cx| {
+                    input.set_value(s, window, cx);
+                });
+                return;
+            }
+        }
+
+        // For RAC / multi-address or SID-based entries, use the full TNS descriptor directly
+        // so it works even if `tnsnames.ora` was loaded from outside `TNS_ADMIN`.
+        let desc = entry.descriptor.clone();
+        self.host.update(cx, |input, cx| {
+            input.set_value(desc, window, cx);
+        });
+        self.database.update(cx, |input, cx| {
+            input.set_value(String::new(), window, cx);
+        });
     }
 
     pub fn to_config(&self, cx: &App) -> Result<ConnectionConfig, String> {
@@ -227,6 +313,8 @@ pub fn render_conn_modal<V: 'static>(
     on_set_engine: impl Fn(&mut V, DbEngine, &mut Window, &mut Context<V>) + Clone + 'static,
     on_set_env: impl Fn(&mut V, EnvironmentTag, &mut Context<V>) + Clone + 'static,
     on_toggle_ssh: impl Fn(&mut V, &mut Context<V>) + 'static,
+    on_browse_tns: impl Fn(&mut V, &mut Context<V>) + 'static,
+    on_pick_tns: impl Fn(&mut V, TnsEntry, &mut Window, &mut Context<V>) + Clone + 'static,
     on_test: impl Fn(&mut V, &mut Context<V>) + 'static,
     on_save: impl Fn(&mut V, bool, &mut Context<V>) + Clone + 'static,
 ) -> impl IntoElement {
@@ -255,6 +343,34 @@ pub fn render_conn_modal<V: 'static>(
     let is_oracle = modal.engine == DbEngine::Oracle;
     let on_save_only = on_save.clone();
     let on_save_connect = on_save;
+
+    let tns_filter_q = modal.tns_filter.read(cx).value().trim().to_ascii_lowercase();
+    let filtered_tns: Vec<TnsEntry> = if is_oracle {
+        modal
+            .tns_entries
+            .iter()
+            .filter(|e| {
+                if tns_filter_q.is_empty() {
+                    return true;
+                }
+                e.alias.to_ascii_lowercase().contains(&tns_filter_q)
+                    || e.summary().to_ascii_lowercase().contains(&tns_filter_q)
+            })
+            .cloned()
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let tns_status = match &modal.tns_path {
+        Some(p) => {
+            let fname = p
+                .file_name()
+                .map(|f| f.to_string_lossy().to_string())
+                .unwrap_or_else(|| p.display().to_string());
+            format!("{} alias ({fname})", modal.tns_entries.len())
+        }
+        None => "Aucun fichier détecté".to_string(),
+    };
 
     // Backdrop + centered dialog
     div()
@@ -301,6 +417,9 @@ pub fn render_conn_modal<V: 'static>(
                 // Body
                 .child(
                     div()
+                        .id("conn-modal-body")
+                        .max_h(px(620.))
+                        .overflow_y_scroll()
                         .p_4()
                         .flex()
                         .flex_col()
@@ -332,6 +451,120 @@ pub fn render_conn_modal<V: 'static>(
                                     }),
                                 )),
                         )
+                        // Oracle tnsnames.ora helper
+                        .when(is_oracle, |el| {
+                            let show_filter = modal.tns_entries.len() > 5;
+                            let tns_err = modal.tns_error.clone();
+                            el.child(
+                                div()
+                                    .p_2p5()
+                                    .rounded_md()
+                                    .bg(rgb(BG_APP))
+                                    .border_1()
+                                    .border_color(rgb(BORDER))
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_1p5()
+                                                    .overflow_hidden()
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(rgb(SKY))
+                                                            .child("tnsnames.ora"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(rgb(TEXT_MUTED))
+                                                            .truncate()
+                                                            .child(format!("· {tns_status}")),
+                                                    ),
+                                            )
+                                            .child(
+                                                Button::new("btn-browse-tns")
+                                                    .small()
+                                                    .label("Parcourir…")
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        on_browse_tns(this, cx);
+                                                    })),
+                                            ),
+                                    )
+                                    .children(tns_err.map(|err| {
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(RED))
+                                            .child(err)
+                                    }))
+                                    .when(show_filter, |el| {
+                                        el.child(Input::new(&modal.tns_filter).small())
+                                    })
+                                    .when(!filtered_tns.is_empty(), |el| {
+                                        el.child(
+                                            div()
+                                                .id("tns-alias-list")
+                                                .max_h(px(130.))
+                                                .overflow_y_scroll()
+                                                .flex()
+                                                .flex_col()
+                                                .gap_0p5()
+                                                .children(filtered_tns.into_iter().enumerate().map(
+                                                    |(i, entry)| {
+                                                        let summary = entry.summary();
+                                                        let alias = entry.alias.clone();
+                                                        let cb = on_pick_tns.clone();
+                                                        div()
+                                                            .id(("tns-entry", i))
+                                                            .px_2()
+                                                            .py_1()
+                                                            .rounded_sm()
+                                                            .cursor_pointer()
+                                                            .hover(|s| s.bg(rgb(BG_HOVER)))
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_between()
+                                                            .gap_2()
+                                                            .on_click(cx.listener(
+                                                                move |this, _, window, cx| {
+                                                                    cb(
+                                                                        this,
+                                                                        entry.clone(),
+                                                                        window,
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            ))
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .font_weight(FontWeight::MEDIUM)
+                                                                    .text_color(rgb(TEXT_MAIN))
+                                                                    .child(alias),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .text_color(rgb(TEXT_MUTED))
+                                                                    .truncate()
+                                                                    .child(summary),
+                                                            )
+                                                    },
+                                                )),
+                                        )
+                                    }),
+                            )
+                        })
                         // Name + Group
                         .child(
                             div()

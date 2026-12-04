@@ -9,7 +9,8 @@ use crate::driver::DatabaseDriver;
 use crate::error::{CoreError, CoreResult};
 use crate::model::{
     CellUpdateRequest, CellValue, ColumnMeta, ConnectionConfig, DatabaseMeta, DbEngine,
-    QueryResult, ResultColumn, SchemaTree, ServerInfo, TableMeta, TablePageResult,
+    QueryResult, ResultColumn, RowDeleteRequest, RowInsertRequest, SchemaTree, ServerInfo,
+    TableMeta, TablePageResult,
 };
 use crate::tunnel::SshTunnel;
 
@@ -463,6 +464,139 @@ impl DatabaseDriver for OracleDriver {
                 .map(|s| s as &dyn oracle::sql_type::ToSql)
                 .collect();
 
+            let stmt = guard
+                .execute(&sql, &params)
+                .map_err(|e| CoreError::Oracle(e.to_string()))?;
+            let affected = stmt.row_count().unwrap_or(0);
+            guard
+                .commit()
+                .map_err(|e| CoreError::Oracle(e.to_string()))?;
+            Ok(affected)
+        })
+        .await
+        .map_err(|e| CoreError::Oracle(e.to_string()))?
+    }
+
+    async fn insert_row(&self, req: &RowInsertRequest) -> CoreResult<u64> {
+        if req.values.is_empty() {
+            return Err(CoreError::InvalidConfig(
+                "Saisis au moins une colonne pour insérer une ligne dans Oracle.".into(),
+            ));
+        }
+
+        let conn = self.conn.clone();
+        let req = req.clone();
+        tokio::task::spawn_blocking(move || {
+            let guard = conn
+                .lock()
+                .map_err(|_| CoreError::Oracle("Verrou Oracle corrompu".into()))?;
+            let sc_q = quote_oracle(&req.database);
+            let tbl_q = quote_oracle(&req.table);
+
+            let cols: Vec<String> = req.values.iter().map(|(c, _)| quote_oracle(c)).collect();
+            let mut bind_vals: Vec<String> = Vec::new();
+            let mut p_idx = 1usize;
+            let mut placeholders = Vec::with_capacity(req.values.len());
+            for (_, v) in &req.values {
+                if let Some(s) = v {
+                    bind_vals.push(s.clone());
+                    placeholders.push(format!(":{p_idx}"));
+                    p_idx += 1;
+                } else {
+                    placeholders.push("NULL".into());
+                }
+            }
+
+            let sql = format!(
+                "INSERT INTO {sc_q}.{tbl_q} ({}) VALUES ({})",
+                cols.join(", "),
+                placeholders.join(", ")
+            );
+            let params: Vec<&dyn oracle::sql_type::ToSql> = bind_vals
+                .iter()
+                .map(|s| s as &dyn oracle::sql_type::ToSql)
+                .collect();
+            let stmt = guard
+                .execute(&sql, &params)
+                .map_err(|e| CoreError::Oracle(e.to_string()))?;
+            let affected = stmt.row_count().unwrap_or(0);
+            guard
+                .commit()
+                .map_err(|e| CoreError::Oracle(e.to_string()))?;
+            Ok(affected)
+        })
+        .await
+        .map_err(|e| CoreError::Oracle(e.to_string()))?
+    }
+
+    async fn delete_row(&self, req: &RowDeleteRequest) -> CoreResult<u64> {
+        if req.primary_keys.is_empty() {
+            return Err(CoreError::InvalidConfig(
+                "Suppression impossible : cette table n'a pas de clé primaire.".into(),
+            ));
+        }
+
+        let conn = self.conn.clone();
+        let req = req.clone();
+        tokio::task::spawn_blocking(move || {
+            let guard = conn
+                .lock()
+                .map_err(|_| CoreError::Oracle("Verrou Oracle corrompu".into()))?;
+            let sc_q = quote_oracle(&req.database);
+            let tbl_q = quote_oracle(&req.table);
+
+            let mut bind_vals: Vec<String> = Vec::new();
+            let mut p_idx = 1usize;
+            let mut where_parts = Vec::with_capacity(req.primary_keys.len());
+            for (pk_col, pk_val) in &req.primary_keys {
+                let pk_q = quote_oracle(pk_col);
+                match pk_val {
+                    CellValue::Null => where_parts.push(format!("{pk_q} IS NULL")),
+                    CellValue::Bool(b) => {
+                        bind_vals.push(if *b { "1" } else { "0" }.into());
+                        where_parts.push(format!("{pk_q} = :{p_idx}"));
+                        p_idx += 1;
+                    }
+                    CellValue::Int(i) => {
+                        bind_vals.push(i.to_string());
+                        where_parts.push(format!("{pk_q} = :{p_idx}"));
+                        p_idx += 1;
+                    }
+                    CellValue::UInt(u) => {
+                        bind_vals.push(u.to_string());
+                        where_parts.push(format!("{pk_q} = :{p_idx}"));
+                        p_idx += 1;
+                    }
+                    CellValue::Float(f) => {
+                        bind_vals.push(f.to_string());
+                        where_parts.push(format!("{pk_q} = :{p_idx}"));
+                        p_idx += 1;
+                    }
+                    CellValue::Decimal(s)
+                    | CellValue::Text(s)
+                    | CellValue::Json(s)
+                    | CellValue::Date(s)
+                    | CellValue::Timestamp(s) => {
+                        bind_vals.push(s.clone());
+                        where_parts.push(format!("{pk_q} = :{p_idx}"));
+                        p_idx += 1;
+                    }
+                    CellValue::Bytes(_) => {
+                        return Err(CoreError::InvalidConfig(
+                            "Clé primaire binaire non supportée.".into(),
+                        ));
+                    }
+                }
+            }
+
+            let sql = format!(
+                "DELETE FROM {sc_q}.{tbl_q} WHERE {} AND ROWNUM = 1",
+                where_parts.join(" AND ")
+            );
+            let params: Vec<&dyn oracle::sql_type::ToSql> = bind_vals
+                .iter()
+                .map(|s| s as &dyn oracle::sql_type::ToSql)
+                .collect();
             let stmt = guard
                 .execute(&sql, &params)
                 .map_err(|e| CoreError::Oracle(e.to_string()))?;

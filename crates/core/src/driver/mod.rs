@@ -10,8 +10,8 @@ use async_trait::async_trait;
 
 use crate::error::CoreResult;
 use crate::model::{
-    CellUpdateRequest, ConnectionConfig, DatabaseMeta, DbEngine, QueryResult, SchemaTree,
-    ServerInfo, TablePageResult,
+    CellUpdateRequest, ConnectionConfig, DatabaseMeta, DbEngine, QueryResult, RowDeleteRequest,
+    RowInsertRequest, SchemaTree, ServerInfo, TablePageResult,
 };
 
 #[async_trait]
@@ -35,6 +35,8 @@ pub trait DatabaseDriver: Send + Sync {
         order_by: Option<(String, bool)>,
     ) -> CoreResult<TablePageResult>;
     async fn update_cell(&self, req: &CellUpdateRequest) -> CoreResult<u64>;
+    async fn insert_row(&self, req: &RowInsertRequest) -> CoreResult<u64>;
+    async fn delete_row(&self, req: &RowDeleteRequest) -> CoreResult<u64>;
     async fn close(&self);
 }
 

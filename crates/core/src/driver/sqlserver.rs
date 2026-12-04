@@ -10,7 +10,8 @@ use crate::driver::DatabaseDriver;
 use crate::error::{CoreError, CoreResult};
 use crate::model::{
     CellUpdateRequest, CellValue, ColumnMeta, ConnectionConfig, DatabaseMeta, DbEngine,
-    QueryResult, ResultColumn, SchemaTree, ServerInfo, TableMeta, TablePageResult,
+    QueryResult, ResultColumn, RowDeleteRequest, RowInsertRequest, SchemaTree, ServerInfo,
+    TableMeta, TablePageResult,
 };
 use crate::tunnel::SshTunnel;
 
@@ -447,6 +448,100 @@ impl DatabaseDriver for SqlServerDriver {
             }
         }
 
+        let mut client = self.client.lock().await;
+        let done = q.execute(&mut *client).await.map_err(map_tib)?;
+        Ok(done.rows_affected().iter().sum())
+    }
+
+    async fn insert_row(&self, req: &RowInsertRequest) -> CoreResult<u64> {
+        let (schema, tbl) = split_schema_table(&req.table);
+        let db_q = quote_mssql(&req.database);
+        let sc_q = quote_mssql(schema);
+        let tbl_q = quote_mssql(tbl);
+
+        if req.values.is_empty() {
+            let sql = format!("INSERT INTO {db_q}.{sc_q}.{tbl_q} DEFAULT VALUES");
+            let mut client = self.client.lock().await;
+            let done = client.execute(sql, &[]).await.map_err(map_tib)?;
+            return Ok(done.rows_affected().iter().sum());
+        }
+
+        let cols: Vec<String> = req.values.iter().map(|(c, _)| quote_mssql(c)).collect();
+        let mut p_idx = 1usize;
+        let mut placeholders = Vec::with_capacity(req.values.len());
+        for (_, v) in &req.values {
+            if v.is_some() {
+                placeholders.push(format!("@P{p_idx}"));
+                p_idx += 1;
+            } else {
+                placeholders.push("NULL".into());
+            }
+        }
+
+        let sql = format!(
+            "INSERT INTO {db_q}.{sc_q}.{tbl_q} ({}) VALUES ({})",
+            cols.join(", "),
+            placeholders.join(", ")
+        );
+        let mut q = Query::new(sql);
+        for (_, val) in &req.values {
+            if let Some(s) = val {
+                q.bind(s.as_str());
+            }
+        }
+        let mut client = self.client.lock().await;
+        let done = q.execute(&mut *client).await.map_err(map_tib)?;
+        Ok(done.rows_affected().iter().sum())
+    }
+
+    async fn delete_row(&self, req: &RowDeleteRequest) -> CoreResult<u64> {
+        if req.primary_keys.is_empty() {
+            return Err(CoreError::InvalidConfig(
+                "Suppression impossible : cette table n'a pas de clé primaire.".into(),
+            ));
+        }
+
+        let (schema, tbl) = split_schema_table(&req.table);
+        let db_q = quote_mssql(&req.database);
+        let sc_q = quote_mssql(schema);
+        let tbl_q = quote_mssql(tbl);
+
+        let mut p_idx = 1usize;
+        let mut where_parts = Vec::with_capacity(req.primary_keys.len());
+        for (pk_col, pk_val) in &req.primary_keys {
+            let pk_q = quote_mssql(pk_col);
+            if matches!(pk_val, CellValue::Null) {
+                where_parts.push(format!("{pk_q} IS NULL"));
+            } else {
+                where_parts.push(format!("{pk_q} = @P{p_idx}"));
+                p_idx += 1;
+            }
+        }
+
+        let sql = format!(
+            "DELETE TOP (1) FROM {db_q}.{sc_q}.{tbl_q} WHERE {}",
+            where_parts.join(" AND ")
+        );
+        let mut q = Query::new(sql);
+        for (_, pk_val) in &req.primary_keys {
+            match pk_val {
+                CellValue::Null => {}
+                CellValue::Bool(b) => q.bind(*b),
+                CellValue::Int(i) => q.bind(*i),
+                CellValue::UInt(u) => q.bind(*u as i64),
+                CellValue::Float(f) => q.bind(*f),
+                CellValue::Decimal(s)
+                | CellValue::Text(s)
+                | CellValue::Json(s)
+                | CellValue::Date(s)
+                | CellValue::Timestamp(s) => q.bind(s.as_str()),
+                CellValue::Bytes(_) => {
+                    return Err(CoreError::InvalidConfig(
+                        "Clé primaire binaire non supportée.".into(),
+                    ));
+                }
+            }
+        }
         let mut client = self.client.lock().await;
         let done = q.execute(&mut *client).await.map_err(map_tib)?;
         Ok(done.rows_affected().iter().sum())
