@@ -1,9 +1,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod conn_modal;
+mod sql_editor;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::Arc;
+use std::rc::Rc;
+use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
 use conn_modal::{render_conn_modal, ConnModalState};
@@ -20,9 +22,12 @@ use querydeck_core::{
     history, storage, CellUpdateRequest, CellValue, ConnectionConfig, DatabaseMeta, DbEngine,
     EnvironmentTag, QueryHistoryEntry, QueryResult, SchemaTree, ServerInfo, TablePageResult,
 };
+use sql_editor::{
+    extract_statement_at_cursor, format_sql, SqlCompletionProvider, SqlHighlighter,
+};
 use uuid::Uuid;
 
-actions!(querydeck, [RunQuery, NewTab, CloseTab, CancelEdit]);
+actions!(querydeck, [RunQuery, NewTab, CloseTab, CancelEdit, FormatSql]);
 
 // Palette (zinc / sky / emerald / amber / red — identical to Tauri dark theme)
 const BG_APP: u32 = 0x09090b;
@@ -106,6 +111,7 @@ struct QueryDeckGpui {
     databases: Vec<DatabaseMeta>,
     active_database: String,
     schema: Option<SchemaTree>,
+    shared_schema: Arc<RwLock<Option<SchemaTree>>>,
     expanded_tables: HashSet<String>,
     collapsed_groups: HashSet<String>,
     connecting_id: Option<String>,
@@ -145,8 +151,21 @@ impl QueryDeckGpui {
                 .expect("failed to build tokio runtime"),
         );
 
+        let shared_schema: Arc<RwLock<Option<SchemaTree>>> = Arc::new(RwLock::new(None));
+        let completion_schema = shared_schema.clone();
+
         let initial_sql = "SELECT * FROM users LIMIT 50;";
-        let editor_state = cx.new(|cx| EditorState::new(window, cx).default_value(initial_sql));
+        let editor_state = cx.new(|cx| {
+            let mut state = EditorState::new(window, cx).default_value(initial_sql);
+            state.set_highlighter_factory(
+                Rc::new(|_| Some(Box::new(SqlHighlighter::default()))),
+                cx,
+            );
+            state.set_highlighter("sql", cx);
+            state.lsp_mut().completion_provider =
+                Some(Rc::new(SqlCompletionProvider::new(completion_schema)));
+            state
+        });
         let table_filter_state =
             cx.new(|cx| InputState::new(window, cx).placeholder("Filtrer les tables…"));
         let inline_input = cx.new(|cx| InputState::new(window, cx));
@@ -172,6 +191,7 @@ impl QueryDeckGpui {
             databases: Vec::new(),
             active_database: String::new(),
             schema: None,
+            shared_schema,
             expanded_tables: HashSet::new(),
             collapsed_groups: HashSet::new(),
             connecting_id: None,
@@ -657,6 +677,22 @@ impl QueryDeckGpui {
         .detach();
     }
 
+    fn set_schema(&mut self, schema: Option<SchemaTree>) {
+        if let Ok(mut guard) = self.shared_schema.write() {
+            *guard = schema.clone();
+        }
+        self.schema = schema;
+    }
+
+    fn format_active_sql(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_editor_to_active_tab(cx);
+        let formatted = format_sql(&self.tabs[self.active_tab_idx].sql);
+        self.tabs[self.active_tab_idx].sql = formatted;
+        self.load_active_tab_into_editor(window, cx);
+        self.toast = Some("SQL formaté".into());
+        cx.notify();
+    }
+
     fn disconnect(&mut self, cx: &mut Context<Self>) {
         if let Some(old) = self.driver.take() {
             self.rt.spawn(async move {
@@ -667,7 +703,7 @@ impl QueryDeckGpui {
         self.server_info = None;
         self.databases.clear();
         self.active_database.clear();
-        self.schema = None;
+        self.set_schema(None);
         self.expanded_tables.clear();
         cx.notify();
     }
@@ -704,7 +740,7 @@ impl QueryDeckGpui {
                         app.databases = dbs;
                         if app.active_database == active_db {
                             if let Some(t) = tree {
-                                app.schema = Some(t);
+                                app.set_schema(Some(t));
                             }
                         }
                         app.toast = Some("Schéma actualisé".into());
@@ -740,7 +776,7 @@ impl QueryDeckGpui {
             let _ = this.update(cx, |app, cx| {
                 if app.active_database == db {
                     match res {
-                        Ok(tree) => app.schema = Some(tree),
+                        Ok(tree) => app.set_schema(Some(tree)),
                         Err(e) => app.global_error = Some(e),
                     }
                     cx.notify();
@@ -752,6 +788,7 @@ impl QueryDeckGpui {
 
     fn run_active_query(&mut self, cx: &mut Context<Self>) {
         self.sync_editor_to_active_tab(cx);
+        let selected_range = self.editor_state.read(cx).selected_range();
         let Some(drv) = self.driver.clone() else {
             return;
         };
@@ -765,7 +802,10 @@ impl QueryDeckGpui {
 
         let tab_id = tab.id.clone();
         let query_id = Uuid::new_v4().to_string();
-        let sql = tab.sql.clone();
+        let sql = extract_statement_at_cursor(&tab.sql, selected_range);
+        if sql.trim().is_empty() {
+            return;
+        }
         let db = if self.active_database.is_empty() {
             None
         } else {
@@ -1068,6 +1108,14 @@ impl QueryDeckGpui {
                     })
                     .when(is_connected && !is_loading, |el| {
                         el.child(
+                            Button::new("btn-format-sql")
+                                .small()
+                                .label("Formater")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.format_active_sql(window, cx);
+                                })),
+                        )
+                        .child(
                             Button::new("btn-run")
                                 .primary()
                                 .small()
@@ -2494,6 +2542,9 @@ impl Render for QueryDeckGpui {
             .on_action(cx.listener(|this, _: &CancelEdit, _, cx| {
                 this.finish_inline_edit(false, cx);
             }))
+            .on_action(cx.listener(|this, _: &FormatSql, window, cx| {
+                this.format_active_sql(window, cx);
+            }))
             .child(self.render_header(cx))
             .child(
                 div()
@@ -2786,6 +2837,14 @@ fn format_select_preview(
             };
             format!("SELECT * FROM {target} {ord} OFFSET {offset} ROWS FETCH NEXT {limit} ROWS ONLY;")
         }
+        DbEngine::Oracle => {
+            let ord = order_col
+                .map(|c| format!(" ORDER BY \"{c}\" {dir}"))
+                .unwrap_or_default();
+            format!(
+                "SELECT * FROM \"{database}\".\"{table}\"{ord} OFFSET {offset} ROWS FETCH NEXT {limit} ROWS ONLY"
+            )
+        }
     }
 }
 
@@ -3001,6 +3060,7 @@ fn main() {
             KeyBinding::new("ctrl-t", NewTab, None),
             KeyBinding::new("ctrl-w", CloseTab, None),
             KeyBinding::new("escape", CancelEdit, None),
+            KeyBinding::new("ctrl-shift-f", FormatSql, None),
         ]);
 
         let options = WindowOptions {

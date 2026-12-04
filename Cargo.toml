@@ -6,7 +6,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 license = "MIT"
 
@@ -21,6 +21,7 @@ chrono = { version = "0.4", features = ["serde"] }
 tracing = "0.1"
 sqlx = { version = "0.8", features = ["runtime-tokio", "tls-native-tls", "mysql", "postgres", "sqlite", "chrono", "bigdecimal", "json", "uuid"] }
 tiberius = { version = "0.12", default-features = false, features = ["native-tls", "chrono", "bigdecimal", "tds73", "sql-browser-tokio"] }
+oracle = "0.6"
 tokio-util = { version = "0.7", features = ["compat"] }
 keyring = { version = "3", features = ["windows-native"] }
 dirs = "6"

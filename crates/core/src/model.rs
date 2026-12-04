@@ -7,6 +7,7 @@ pub enum DbEngine {
     Postgres,
     Sqlite,
     SqlServer,
+    Oracle,
 }
 
 impl DbEngine {
@@ -16,6 +17,7 @@ impl DbEngine {
             DbEngine::Postgres => "PostgreSQL",
             DbEngine::Sqlite => "SQLite",
             DbEngine::SqlServer => "SQL Server",
+            DbEngine::Oracle => "Oracle",
         }
     }
 
@@ -25,6 +27,7 @@ impl DbEngine {
             DbEngine::Postgres => "PG",
             DbEngine::Sqlite => "SL",
             DbEngine::SqlServer => "MS",
+            DbEngine::Oracle => "OR",
         }
     }
 
@@ -34,6 +37,7 @@ impl DbEngine {
             DbEngine::Postgres => 5432,
             DbEngine::Sqlite => 0,
             DbEngine::SqlServer => 1433,
+            DbEngine::Oracle => 1521,
         }
     }
 }

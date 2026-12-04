@@ -241,6 +241,7 @@ pub fn render_conn_modal<V: 'static>(
         ("PostgreSQL", DbEngine::Postgres),
         ("SQLite", DbEngine::Sqlite),
         ("SQL Server", DbEngine::SqlServer),
+        ("Oracle", DbEngine::Oracle),
     ];
 
     let envs = [
@@ -251,6 +252,7 @@ pub fn render_conn_modal<V: 'static>(
     ];
 
     let is_sqlite = modal.engine == DbEngine::Sqlite;
+    let is_oracle = modal.engine == DbEngine::Oracle;
     let on_save_only = on_save.clone();
     let on_save_connect = on_save;
 
@@ -435,7 +437,7 @@ pub fn render_conn_modal<V: 'static>(
                                     ),
                             )
                         })
-                        // Database or SQLite file path
+                        // Database / Service Name or SQLite file path
                         .child(
                             div()
                                 .flex()
@@ -443,6 +445,8 @@ pub fn render_conn_modal<V: 'static>(
                                 .gap_1()
                                 .child(field_label(if is_sqlite {
                                     "Chemin du fichier SQLite (ex: C:\\data\\app.db)"
+                                } else if is_oracle {
+                                    "Service Name / Alias TNS (ex: ORCLPDB1 ou alias tnsnames.ora)"
                                 } else {
                                     "Base par défaut (optionnel)"
                                 }))

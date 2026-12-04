@@ -10,11 +10,16 @@ Pre-built Windows binaries (`QueryDeck-windows-x64.exe` and `.zip`) are publishe
 
 ## Features
 
-* **Multi-DBMS native engines**: **MariaDB / MySQL**, **PostgreSQL**, **SQLite**, and **SQL Server (MSSQL)** (`sqlx` + `tiberius` async drivers with `test_before_acquire` for reliable remote/tunneled connections).
+* **Multi-DBMS native engines**: **MariaDB / MySQL**, **PostgreSQL**, **SQLite**, **SQL Server (MSSQL)**, and **Oracle** (ODPI-C, dynamically loads Oracle Instant Client at runtime only when connecting to Oracle).
 * **Saved connections with collapsible groups**: organize profiles into folders, tag environments (`Local`, `Dev`, `Staging`, `Prod`), and store passwords securely in the **Windows Credential Manager** (`keyring` — never written in plaintext).
 * **Built-in SSH tunneling**: opens an OpenSSH tunnel automatically in the background without a console window (supports private keys, `~/.ssh/config`, and Windows `ssh-agent`).
-* **Fast schema explorer**: collapsible tables (`▸`/`▾`) with instant search filtering.
-* **Multi-tab SQL editor & real query cancellation**: `gpui-component` code editor + **Stop (`KILL QUERY`)** to cancel running queries server-side.
+* **Fast schema explorer**: collapsible tables (`▸`/`▾`), instant search filtering, manual refresh (`↻`), and automatic refresh after DDL queries (`CREATE`/`ALTER`/`DROP`/`RENAME`).
+* **DataGrip-style SQL editor & real query cancellation**:
+  * Native SQL syntax highlighting (keywords, functions, strings, numbers, comments, identifiers).
+  * Schema-aware autocomplete for tables, columns (`table.`), SQL keywords, and functions.
+  * Smart execution (`Ctrl+Enter`) runs only the selected text or the statement under the cursor.
+  * Built-in SQL formatter (`Ctrl+Shift+F` or **Formater** button), auto-expanding full-height editor when no table results are shown, and draggable split handle.
+  * **Stop (`KILL QUERY` / `pg_cancel_backend` / Oracle break)** to cancel running queries server-side.
 * **GPU-virtualized results grid (`uniform_list`)**:
   * Compact single-line rows (`26 px`), smart SQL type-based column widths, vertical wheel scroll + horizontal scroll (`Shift + Wheel` or scrollbar).
   * Server-side pagination (`◀` / `▶`) and column sorting.
@@ -25,7 +30,8 @@ Pre-built Windows binaries (`QueryDeck-windows-x64.exe` and `.zip`) are publishe
 
 | Shortcut | Action |
 | :--- | :--- |
-| `Ctrl+Enter` | Execute active SQL query |
+| `Ctrl+Enter` | Execute selected SQL or statement at cursor |
+| `Ctrl+Shift+F` | Format SQL query |
 | `Ctrl+T` | New SQL tab |
 | `Ctrl+W` | Close active tab |
 | `Shift + Wheel` | Horizontal scroll in results grid |

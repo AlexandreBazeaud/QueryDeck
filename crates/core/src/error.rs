@@ -28,6 +28,9 @@ pub enum CoreError {
 
     #[error("SQL Server error: {0}")]
     SqlServer(String),
+
+    #[error("Oracle error: {0}")]
+    Oracle(String),
 }
 
 pub type CoreResult<T> = Result<T, CoreError>;

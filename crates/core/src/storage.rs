@@ -77,7 +77,11 @@ pub fn save_connection(mut config: ConnectionConfig) -> CoreResult<ConnectionCon
             "Le nom de la connexion ne peut pas être vide".into(),
         ));
     }
-    if config.engine != crate::model::DbEngine::Sqlite && config.host.trim().is_empty() {
+    if !matches!(
+        config.engine,
+        crate::model::DbEngine::Sqlite | crate::model::DbEngine::Oracle
+    ) && config.host.trim().is_empty()
+    {
         return Err(CoreError::InvalidConfig(
             "L'hôte ne peut pas être vide".into(),
         ));

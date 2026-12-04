@@ -1,4 +1,5 @@
 pub mod mariadb;
+pub mod oracle;
 pub mod postgres;
 pub mod sqlite;
 pub mod sqlserver;
@@ -43,5 +44,6 @@ pub async fn connect(config: &ConnectionConfig) -> CoreResult<Arc<dyn DatabaseDr
         DbEngine::Postgres => Ok(Arc::new(postgres::PostgresDriver::connect(config).await?)),
         DbEngine::Sqlite => Ok(Arc::new(sqlite::SqliteDriver::connect(config).await?)),
         DbEngine::SqlServer => Ok(Arc::new(sqlserver::SqlServerDriver::connect(config).await?)),
+        DbEngine::Oracle => Ok(Arc::new(oracle::OracleDriver::connect(config).await?)),
     }
 }

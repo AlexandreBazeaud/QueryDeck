@@ -1,0 +1,34 @@
+# Changelog
+
+All notable changes to **QueryDeck** are documented in this file.
+
+## [v0.3.0] - 2026-12-04
+
+### Added
+- **Oracle Database support** (`oracle` / ODPI-C):
+  - Easy Connect (`host:port/service_name`), `tnsnames.ora` alias support, and SSH tunneling.
+  - Dynamically loads Oracle Instant Client (`oci.dll`) at runtime only when connecting to Oracle (zero impact on machines without Instant Client).
+  - Schema explorer (`ALL_TABLES`, `ALL_VIEWS`, `ALL_TAB_COLUMNS`, primary keys), `OFFSET ... FETCH NEXT` pagination, and parameterized inline cell editing (`UPDATE ... WHERE pk = :1 AND ROWNUM = 1` + commit).
+- **SQL Editor upgrades**:
+  - Native **SQL syntax highlighting** (keywords, functions, strings, numbers, comments, quoted identifiers).
+  - **Schema-aware autocomplete** for tables, columns (including `table.` context), SQL keywords, and functions.
+  - **Smart statement execution** (`Ctrl+Enter`): runs only the selected SQL or the statement under the cursor when multiple `;`-separated queries exist in a tab.
+  - **SQL Formatter** (`Ctrl+Shift+F` or **Formater** button).
+
+## [v0.2.0] - 2026-12-03
+
+### Added
+- **Multi-DBMS native drivers**: PostgreSQL (`sqlx`), SQLite (`sqlx`), and SQL Server / MSSQL (`tiberius`), with engine selector and engine badges (`MY`, `PG`, `SL`, `MS`).
+- **Schema refresh**: manual `↻` refresh button in the sidebar + automatic schema refresh after `CREATE`, `DROP`, `ALTER`, or `RENAME` statements.
+- **Resizable & auto-expanding SQL editor**: full-height editor when no table results are displayed, plus a draggable split handle between editor and results grid.
+
+### Improved
+- **Connection switching feedback**: immediate amber loading indicator in the sidebar, header, and status bar when switching connections; preserves the active working connection if the new target fails or times out.
+
+## [v0.1.0] - 2026-12-03
+
+### Added
+- Initial **100% Rust + GPUI** native desktop release for Windows x64 (with automatic DirectX 11 WARP software fallback on GPU-less VDIs).
+- MariaDB / MySQL driver with async pools, `KILL QUERY` cancellation, and built-in OpenSSH tunneling.
+- Saved connection profiles with collapsible groups, environment badges (`Local`, `Dev`, `Staging`, `Prod`), and Windows Credential Manager (`keyring`) password storage.
+- GPU-virtualized results grid (`uniform_list`) with 2D scrolling (`Shift + Wheel`), server-side pagination, column sorting, inline cell editing with `Voir SQL` preview, automatic `UPDATE` history logging, JSON cell inspector, and CSV export.

@@ -49,12 +49,30 @@ jobs:
             echo "name=${{ github.ref_name }}" >> $env:GITHUB_OUTPUT
           }
 
+      - name: Extract release notes from CHANGELOG.md
+        id: notes
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.tag.outputs.name }}"
+          if (Test-Path "CHANGELOG.md") {
+            $content = Get-Content "CHANGELOG.md" -Raw
+            $escaped = [regex]::Escape($tag)
+            $pattern = "(?ms)^## \[$escaped\][^\r\n]*\r?\n(.*?)(?=^## \[|\z)"
+            if ($content -match $pattern) {
+              $Matches[1].Trim() | Out-File -FilePath "dist\release_notes.md" -Encoding utf8
+              echo "has_notes=true" >> $env:GITHUB_OUTPUT
+              exit 0
+            }
+          }
+          echo "has_notes=false" >> $env:GITHUB_OUTPUT
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.tag.outputs.name }}
           name: QueryDeck ${{ steps.tag.outputs.name }}
-          generate_release_notes: true
+          body_path: ${{ steps.notes.outputs.has_notes == 'true' && 'dist/release_notes.md' || '' }}
+          generate_release_notes: ${{ steps.notes.outputs.has_notes != 'true' }}
           files: |
             dist/QueryDeck-windows-x64.exe
             dist/QueryDeck-windows-x64.zip

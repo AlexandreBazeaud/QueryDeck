@@ -173,7 +173,7 @@ Mesures live relevées sur les 3 versions en parallèle (même base distante, pl
 ### Phase 5 — QueryDeck GPUI « Niveau DataGrip »
 - [x] **Modale connexions + Tunnel SSH intégré** (`crates/core/src/tunnel.rs` via OpenSSH natif, clé privée / `~/.ssh/config` / `ssh-agent` + mots de passe MariaDB dans `keyring`).
 - [x] **Raccourcis clavier IDE** (`Ctrl+Enter` exécuter, `Ctrl+T` onglet, `Ctrl+W` fermer).
-- [ ] **Coloration syntaxique SQL + autocomplétion** des tables et colonnes dans `gpui-component::Editor`.
+- [x] **Coloration syntaxique SQL + autocomplétion** des tables et colonnes + formatage (`Ctrl+Shift+F`) + exécution sous le curseur/sélection dans `gpui-component::Editor`.
 - [x] **Édition inline des cellules** (double-clic + staging + commit paramétré `update_cell`).
 - [x] **Virtualisation GPU (`uniform_list`)** pour scroller 100 000+ lignes à 120 FPS.
 - [ ] **EXPLAIN visuel**, **Import/Export CSV/JSON** fichier, **Diagramme ER**, support PostgreSQL/SQLite.
