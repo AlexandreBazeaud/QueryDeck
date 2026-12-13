@@ -546,6 +546,21 @@ fn split_sql_statements(sql: &str) -> Vec<(Range<usize>, &str)> {
     results
 }
 
+/// Split a full SQL script into individual non-empty executable statements.
+pub fn split_executable_statements(sql: &str) -> Vec<String> {
+    split_sql_statements(sql)
+        .into_iter()
+        .map(|(_, s)| s.trim().trim_end_matches(';').trim().to_string())
+        .filter(|s| {
+            // Skip chunks that contain only comments/whitespace
+            s.lines().any(|line| {
+                let t = line.trim();
+                !t.is_empty() && !t.starts_with("--")
+            })
+        })
+        .collect()
+}
+
 // ============================================================================
 // 4. Clean SQL Formatter (Ctrl+Shift+F / "Formater" button)
 // ============================================================================

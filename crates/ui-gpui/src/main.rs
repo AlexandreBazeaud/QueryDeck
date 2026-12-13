@@ -5,6 +5,7 @@ mod row_modal;
 mod sql_editor;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
@@ -20,20 +21,33 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use querydeck_core::driver::{self, DatabaseDriver};
 use querydeck_core::{
-    history, storage, CellUpdateRequest, CellValue, ColumnMeta, ConnectionConfig, DatabaseMeta,
-    DbEngine, EnvironmentTag, QueryHistoryEntry, QueryResult, RowDeleteRequest, SchemaTree,
-    ServerInfo, TablePageResult,
+    analyze_sql_risk, history, is_write_sql, session, snippets, storage, CellUpdateRequest,
+    CellValue, ColumnMeta, ConnectionConfig, DatabaseMeta, DbEngine, EnvironmentTag,
+    QueryHistoryEntry, QueryResult, ResultColumn, RowDeleteRequest, SavedSession, SavedSnippet,
+    SavedTab, SchemaTree, ServerInfo, SqlRisk, TablePageResult,
 };
 use row_modal::{
     format_delete_sql, format_insert_sql, render_insert_row_modal, result_to_json,
     result_to_sql_inserts, InsertRowModalState,
 };
 use sql_editor::{
-    extract_statement_at_cursor, format_sql, SqlCompletionProvider, SqlHighlighter,
+    extract_statement_at_cursor, format_sql, split_executable_statements, SqlCompletionProvider,
+    SqlHighlighter,
 };
 use uuid::Uuid;
 
-actions!(querydeck, [RunQuery, NewTab, CloseTab, CancelEdit, FormatSql]);
+actions!(
+    querydeck,
+    [
+        RunQuery,
+        NewTab,
+        CloseTab,
+        CancelEdit,
+        FormatSql,
+        OpenSqlFile,
+        SaveSqlFile
+    ]
+);
 
 // Palette (zinc / sky / emerald / amber / red — identical to Tauri dark theme)
 const BG_APP: u32 = 0x09090b;
@@ -80,6 +94,7 @@ struct QueryTab {
     id: String,
     title: String,
     sql: String,
+    file_path: Option<PathBuf>,
     result: Option<QueryResult>,
     error: Option<String>,
     loading: bool,
@@ -96,6 +111,7 @@ impl QueryTab {
             id: Uuid::new_v4().to_string(),
             title: title.into(),
             sql: sql.into(),
+            file_path: None,
             result: None,
             error: None,
             loading: false,
@@ -106,6 +122,15 @@ impl QueryTab {
             pending_edits: HashMap::new(),
         }
     }
+}
+
+struct PendingDangerousQuery {
+    tab_id: String,
+    sql: String,
+    reasons: Vec<String>,
+    env: EnvironmentTag,
+    conn_name: String,
+    run_as_script: bool,
 }
 
 struct QueryDeckGpui {
@@ -129,19 +154,23 @@ struct QueryDeckGpui {
     tab_counter: usize,
 
     show_history: bool,
+    show_snippets: bool,
     show_editor: bool,
     show_pending_sql: bool,
     editor_height: f32,
     resizing_editor: Option<(f32, f32)>,
     history_entries: Vec<QueryHistoryEntry>,
+    snippets: Vec<SavedSnippet>,
     toast: Option<String>,
     conn_modal: Option<ConnModalState>,
     insert_modal: Option<InsertRowModalState>,
     pending_delete: Option<RowDeleteRequest>,
+    pending_dangerous_query: Option<PendingDangerousQuery>,
 
     editor_state: Entity<EditorState>,
     table_filter_state: Entity<InputState>,
     result_filter_state: Entity<InputState>,
+    snippet_title_input: Entity<InputState>,
     inline_input: Entity<InputState>,
     editing_cell: Option<(usize, usize)>,
     committing_edits: bool,
@@ -163,7 +192,28 @@ impl QueryDeckGpui {
         let shared_schema: Arc<RwLock<Option<SchemaTree>>> = Arc::new(RwLock::new(None));
         let completion_schema = shared_schema.clone();
 
-        let initial_sql = "SELECT * FROM users LIMIT 50;";
+        let (tabs, active_tab_idx, tab_counter) = match session::load_session().ok().flatten() {
+            Some(saved) if !saved.tabs.is_empty() => {
+                let count = saved.tabs.len();
+                let restored: Vec<QueryTab> = saved
+                    .tabs
+                    .into_iter()
+                    .map(|t| {
+                        let mut qt = QueryTab::new(t.title, t.sql);
+                        qt.file_path = t.file_path.map(PathBuf::from);
+                        qt
+                    })
+                    .collect();
+                let idx = saved.active_tab_idx.min(count.saturating_sub(1));
+                (restored, idx, count + 1)
+            }
+            _ => (
+                vec![QueryTab::new("Requête 1", "SELECT * FROM users LIMIT 50;")],
+                0,
+                2,
+            ),
+        };
+        let initial_sql = tabs[active_tab_idx].sql.clone();
         let editor_state = cx.new(|cx| {
             let mut state = EditorState::new(window, cx).default_value(initial_sql);
             state.set_highlighter_factory(
@@ -179,6 +229,8 @@ impl QueryDeckGpui {
             cx.new(|cx| InputState::new(window, cx).placeholder("Filtrer les tables…"));
         let result_filter_state =
             cx.new(|cx| InputState::new(window, cx).placeholder("Filtrer les résultats…"));
+        let snippet_title_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Nom du favori…"));
         let inline_input = cx.new(|cx| InputState::new(window, cx));
 
         let inline_sub = cx.subscribe_in(&inline_input, window, |this, _, ev, _window, cx| {
@@ -192,6 +244,7 @@ impl QueryDeckGpui {
 
         let saved_connections = storage::list_connections().unwrap_or_default();
         let history_entries = history::list_history(100).unwrap_or_default();
+        let saved_snippets = snippets::list_snippets().unwrap_or_default();
 
         Self {
             rt,
@@ -208,22 +261,26 @@ impl QueryDeckGpui {
             connecting_id: None,
             connecting_name: None,
             global_error: None,
-            tabs: vec![QueryTab::new("Requête 1", initial_sql)],
-            active_tab_idx: 0,
-            tab_counter: 2,
+            tabs,
+            active_tab_idx,
+            tab_counter,
             show_history: false,
+            show_snippets: false,
             show_editor: true,
             show_pending_sql: false,
             editor_height: 220.0,
             resizing_editor: None,
             history_entries,
+            snippets: saved_snippets,
             toast: None,
             conn_modal: None,
             insert_modal: None,
             pending_delete: None,
+            pending_dangerous_query: None,
             editor_state,
             table_filter_state,
             result_filter_state,
+            snippet_title_input,
             inline_input,
             editing_cell: None,
             committing_edits: false,
@@ -234,8 +291,16 @@ impl QueryDeckGpui {
         }
     }
 
+    fn is_read_only(&self) -> bool {
+        self.active_connection
+            .as_ref()
+            .map(|c| c.read_only)
+            .unwrap_or(false)
+    }
+
     fn can_edit_active_tab(&self) -> bool {
         self.driver.is_some()
+            && !self.is_read_only()
             && self.tabs[self.active_tab_idx]
                 .edit_target
                 .as_ref()
@@ -244,6 +309,9 @@ impl QueryDeckGpui {
     }
 
     fn open_insert_row_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_edit_active_tab() {
+            return;
+        }
         let tab = &self.tabs[self.active_tab_idx];
         let Some(et) = tab.edit_target.clone() else {
             return;
@@ -373,6 +441,9 @@ impl QueryDeckGpui {
     }
 
     fn prepare_delete_selected_row(&mut self, cx: &mut Context<Self>) {
+        if !self.can_edit_active_tab() {
+            return;
+        }
         let tab = &self.tabs[self.active_tab_idx];
         let (Some((r_idx, _)), Some(res), Some(et)) =
             (tab.selected_cell, &tab.result, &tab.edit_target)
@@ -871,6 +942,161 @@ impl QueryDeckGpui {
         });
     }
 
+    fn persist_session(&self) {
+        let saved = SavedSession {
+            tabs: self
+                .tabs
+                .iter()
+                .map(|t| SavedTab {
+                    title: t.title.clone(),
+                    sql: t.sql.clone(),
+                    file_path: t.file_path.as_ref().map(|p| p.to_string_lossy().to_string()),
+                })
+                .collect(),
+            active_tab_idx: self.active_tab_idx,
+        };
+        let _ = session::save_session(&saved);
+    }
+
+    fn open_sql_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Ouvrir un script SQL (.sql)".into()),
+        });
+        let win_handle = window.window_handle();
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = receiver.await {
+                if let Some(path) = paths.into_iter().next() {
+                    let read_res = std::fs::read(&path)
+                        .map(|bytes| String::from_utf8_lossy(&bytes).to_string());
+                    let _ = cx.update_window(win_handle, |_, window, cx| {
+                        let _ = this.update(cx, |app, cx| match read_res {
+                            Ok(content) => {
+                                let fname = path
+                                    .file_name()
+                                    .map(|f| f.to_string_lossy().to_string())
+                                    .unwrap_or_else(|| "script.sql".to_string());
+                                let idx = app.add_tab(Some(fname.clone()), content, window, cx);
+                                app.tabs[idx].file_path = Some(path);
+                                app.persist_session();
+                                app.toast = Some(format!("Ouvert : {fname}"));
+                                cx.notify();
+                            }
+                            Err(e) => {
+                                app.global_error = Some(format!("Impossible d'ouvrir le fichier : {e}"));
+                                cx.notify();
+                            }
+                        });
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn save_sql_file(&mut self, cx: &mut Context<Self>) {
+        self.sync_editor_to_active_tab(cx);
+        let tab = &self.tabs[self.active_tab_idx];
+        let sql = tab.sql.clone();
+        let tab_id = tab.id.clone();
+
+        if let Some(path) = tab.file_path.clone() {
+            match std::fs::write(&path, sql) {
+                Ok(()) => {
+                    let fname = path
+                        .file_name()
+                        .map(|f| f.to_string_lossy().to_string())
+                        .unwrap_or_else(|| path.display().to_string());
+                    self.persist_session();
+                    self.toast = Some(format!("Enregistré : {fname}"));
+                }
+                Err(e) => {
+                    self.global_error = Some(format!("Erreur d'enregistrement : {e}"));
+                }
+            }
+            cx.notify();
+            return;
+        }
+
+        let clean_title: String = tab
+            .title
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+            .collect();
+        let suggested = if clean_title.to_ascii_lowercase().ends_with(".sql") {
+            clean_title
+        } else if clean_title.is_empty() {
+            "requete.sql".to_string()
+        } else {
+            format!("{clean_title}.sql")
+        };
+        let start_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let receiver = cx.prompt_for_new_path(&start_dir, Some(&suggested));
+
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(path))) = receiver.await {
+                let write_res = std::fs::write(&path, sql);
+                let _ = this.update(cx, |app, cx| match write_res {
+                    Ok(()) => {
+                        let fname = path
+                            .file_name()
+                            .map(|f| f.to_string_lossy().to_string())
+                            .unwrap_or_else(|| path.display().to_string());
+                        if let Some(t) = app.tabs.iter_mut().find(|t| t.id == tab_id) {
+                            t.file_path = Some(path);
+                            t.title = fname.clone();
+                        }
+                        app.persist_session();
+                        app.toast = Some(format!("Enregistré : {fname}"));
+                        cx.notify();
+                    }
+                    Err(e) => {
+                        app.global_error = Some(format!("Erreur d'enregistrement : {e}"));
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn save_current_tab_as_snippet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_editor_to_active_tab(cx);
+        let tab = &self.tabs[self.active_tab_idx];
+        let sql = tab.sql.trim().to_string();
+        if sql.is_empty() {
+            return;
+        }
+        let custom_title = self.snippet_title_input.read(cx).value().trim().to_string();
+        let title = if !custom_title.is_empty() {
+            custom_title
+        } else {
+            tab.title.clone()
+        };
+        let engine = self.active_connection.as_ref().map(|c| c.engine);
+        match snippets::save_snippet(title.clone(), sql, engine) {
+            Ok(_) => {
+                self.snippets = snippets::list_snippets().unwrap_or_default();
+                self.snippet_title_input.update(cx, |inp, cx| {
+                    inp.set_value(String::new(), window, cx);
+                });
+                self.toast = Some(format!("Favori enregistré : {title}"));
+            }
+            Err(e) => {
+                self.global_error = Some(format!("Erreur favori : {e}"));
+            }
+        }
+        cx.notify();
+    }
+
+    fn delete_saved_snippet(&mut self, id: String, cx: &mut Context<Self>) {
+        let _ = snippets::delete_snippet(&id);
+        self.snippets = snippets::list_snippets().unwrap_or_default();
+        cx.notify();
+    }
+
     fn switch_tab(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
         if idx >= self.tabs.len() || idx == self.active_tab_idx {
             return;
@@ -878,6 +1104,7 @@ impl QueryDeckGpui {
         self.sync_editor_to_active_tab(cx);
         self.active_tab_idx = idx;
         self.load_active_tab_into_editor(window, cx);
+        self.persist_session();
         cx.notify();
     }
 
@@ -897,6 +1124,7 @@ impl QueryDeckGpui {
         self.tabs.push(QueryTab::new(title, sql));
         self.active_tab_idx = self.tabs.len() - 1;
         self.load_active_tab_into_editor(window, cx);
+        self.persist_session();
         cx.notify();
         self.active_tab_idx
     }
@@ -904,9 +1132,11 @@ impl QueryDeckGpui {
     fn close_tab(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
         if self.tabs.len() <= 1 {
             self.tabs[0].sql.clear();
+            self.tabs[0].file_path = None;
             self.tabs[0].result = None;
             self.tabs[0].error = None;
             self.load_active_tab_into_editor(window, cx);
+            self.persist_session();
             cx.notify();
             return;
         }
@@ -916,6 +1146,7 @@ impl QueryDeckGpui {
             self.active_tab_idx = self.tabs.len() - 1;
         }
         self.load_active_tab_into_editor(window, cx);
+        self.persist_session();
         cx.notify();
     }
 
@@ -1106,9 +1337,9 @@ impl QueryDeckGpui {
     fn run_active_query(&mut self, cx: &mut Context<Self>) {
         self.sync_editor_to_active_tab(cx);
         let selected_range = self.editor_state.read(cx).selected_range();
-        let Some(drv) = self.driver.clone() else {
+        if self.driver.is_none() {
             return;
-        };
+        }
         let Some(conn) = self.active_connection.clone() else {
             return;
         };
@@ -1118,11 +1349,122 @@ impl QueryDeckGpui {
         }
 
         let tab_id = tab.id.clone();
-        let query_id = Uuid::new_v4().to_string();
         let sql = extract_statement_at_cursor(&tab.sql, selected_range);
         if sql.trim().is_empty() {
             return;
         }
+
+        if conn.read_only && is_write_sql(&sql) {
+            tab.error = Some(
+                "Mode lecture seule (Read-Only) : cette requête d'écriture est bloquée sur cette connexion."
+                    .to_string(),
+            );
+            cx.notify();
+            return;
+        }
+
+        if matches!(conn.environment, EnvironmentTag::Prod | EnvironmentTag::Staging) {
+            if let SqlRisk::Dangerous { reasons } = analyze_sql_risk(&sql) {
+                self.pending_dangerous_query = Some(PendingDangerousQuery {
+                    tab_id,
+                    sql,
+                    reasons,
+                    env: conn.environment.clone(),
+                    conn_name: conn.name.clone(),
+                    run_as_script: false,
+                });
+                cx.notify();
+                return;
+            }
+        }
+
+        self.persist_session();
+        self.execute_query_now(tab_id, sql, cx);
+    }
+
+    fn run_active_script(&mut self, cx: &mut Context<Self>) {
+        self.sync_editor_to_active_tab(cx);
+        if self.driver.is_none() {
+            return;
+        }
+        let Some(conn) = self.active_connection.clone() else {
+            return;
+        };
+        let tab = &mut self.tabs[self.active_tab_idx];
+        if tab.loading || tab.sql.trim().is_empty() {
+            return;
+        }
+
+        let tab_id = tab.id.clone();
+        let full_sql = tab.sql.clone();
+        let stmts = split_executable_statements(&full_sql);
+        if stmts.is_empty() {
+            return;
+        }
+
+        if conn.read_only && is_write_sql(&full_sql) {
+            tab.error = Some(
+                "Mode lecture seule (Read-Only) : ce script contient des requêtes d'écriture bloquées."
+                    .to_string(),
+            );
+            cx.notify();
+            return;
+        }
+
+        if matches!(conn.environment, EnvironmentTag::Prod | EnvironmentTag::Staging) {
+            if let SqlRisk::Dangerous { reasons } = analyze_sql_risk(&full_sql) {
+                self.pending_dangerous_query = Some(PendingDangerousQuery {
+                    tab_id,
+                    sql: full_sql,
+                    reasons,
+                    env: conn.environment.clone(),
+                    conn_name: conn.name.clone(),
+                    run_as_script: true,
+                });
+                cx.notify();
+                return;
+            }
+        }
+
+        self.persist_session();
+        if stmts.len() == 1 {
+            self.execute_query_now(tab_id, stmts[0].clone(), cx);
+        } else {
+            self.execute_script_now(tab_id, stmts, cx);
+        }
+    }
+
+    fn confirm_dangerous_query(&mut self, cx: &mut Context<Self>) {
+        let Some(pending) = self.pending_dangerous_query.take() else {
+            return;
+        };
+        if pending.run_as_script {
+            let stmts = split_executable_statements(&pending.sql);
+            if stmts.len() == 1 {
+                self.execute_query_now(pending.tab_id, stmts[0].clone(), cx);
+            } else if !stmts.is_empty() {
+                self.execute_script_now(pending.tab_id, stmts, cx);
+            }
+        } else {
+            self.execute_query_now(pending.tab_id, pending.sql, cx);
+        }
+    }
+
+    fn execute_script_now(&mut self, tab_id: String, stmts: Vec<String>, cx: &mut Context<Self>) {
+        let Some(drv) = self.driver.clone() else {
+            return;
+        };
+        let Some(conn) = self.active_connection.clone() else {
+            return;
+        };
+        let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) else {
+            return;
+        };
+        if tab.loading {
+            return;
+        }
+
+        let query_id = Uuid::new_v4().to_string();
         let db = if self.active_database.is_empty() {
             None
         } else {
@@ -1136,6 +1478,147 @@ impl QueryDeckGpui {
         tab.pending_edits.clear();
         tab.active_query_id = Some(query_id.clone());
         self.editing_cell = None;
+        self.pending_delete = None;
+        cx.notify();
+
+        let total = stmts.len();
+        let has_ddl = stmts.iter().any(|s| {
+            let u = s.trim_start().to_ascii_uppercase();
+            u.starts_with("CREATE")
+                || u.starts_with("DROP")
+                || u.starts_with("ALTER")
+                || u.starts_with("RENAME")
+        });
+        let rt = self.rt.clone();
+        cx.spawn(async move |this, cx| {
+            let outcome = rt
+                .spawn(async move {
+                    let overall_start = Instant::now();
+                    let mut report_rows: Vec<Vec<CellValue>> = Vec::with_capacity(total);
+                    let mut total_affected: u64 = 0;
+
+                    for (idx, stmt) in stmts.into_iter().enumerate() {
+                        let start = Instant::now();
+                        let preview = preview_str(&stmt);
+                        match drv.execute_query(&query_id, &stmt, 500).await {
+                            Ok(r) => {
+                                total_affected += r.rows_affected;
+                                let _ = history::record_history(
+                                    conn.id.clone(),
+                                    conn.name.clone(),
+                                    db.clone(),
+                                    stmt,
+                                    r.elapsed_ms,
+                                    Some(r.rows.len()),
+                                    None,
+                                );
+                                let count = if r.columns.is_empty() {
+                                    r.rows_affected as i64
+                                } else {
+                                    r.rows.len() as i64
+                                };
+                                report_rows.push(vec![
+                                    CellValue::Int((idx + 1) as i64),
+                                    CellValue::Text(preview),
+                                    CellValue::Int(count),
+                                    CellValue::Int(r.elapsed_ms as i64),
+                                    CellValue::Text("OK".into()),
+                                ]);
+                            }
+                            Err(e) => {
+                                let err_str = e.to_string();
+                                let _ = history::record_history(
+                                    conn.id.clone(),
+                                    conn.name.clone(),
+                                    db.clone(),
+                                    stmt,
+                                    start.elapsed().as_millis() as u64,
+                                    None,
+                                    Some(err_str.clone()),
+                                );
+                                return Err(format!(
+                                    "Erreur sur l'instruction #{} / {} : {}",
+                                    idx + 1,
+                                    total,
+                                    err_str
+                                ));
+                            }
+                        }
+                    }
+
+                    Ok::<_, String>(QueryResult {
+                        columns: vec![
+                            ResultColumn { name: "#".into(), type_name: "INT".into() },
+                            ResultColumn { name: "Requête".into(), type_name: "TEXT".into() },
+                            ResultColumn { name: "Lignes".into(), type_name: "INT".into() },
+                            ResultColumn { name: "Durée (ms)".into(), type_name: "INT".into() },
+                            ResultColumn { name: "Statut".into(), type_name: "TEXT".into() },
+                        ],
+                        rows: report_rows,
+                        rows_affected: total_affected,
+                        elapsed_ms: overall_start.elapsed().as_millis() as u64,
+                        truncated: false,
+                    })
+                })
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()));
+
+            let _ = this.update(cx, |app, cx| {
+                if let Some(t) = app.tabs.iter_mut().find(|t| t.id == tab_id) {
+                    t.loading = false;
+                    t.active_query_id = None;
+                    t.selected_cell = None;
+                    match outcome {
+                        Ok(r) => {
+                            let ms = r.elapsed_ms;
+                            t.result = Some(r);
+                            t.error = None;
+                            app.toast = Some(format!(
+                                "Script exécuté : {total}/{total} requêtes ({ms} ms)"
+                            ));
+                            if has_ddl {
+                                app.refresh_schema_and_databases(cx);
+                            }
+                        }
+                        Err(e) => t.error = Some(e),
+                    }
+                }
+                app.history_entries = history::list_history(100).unwrap_or_default();
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn execute_query_now(&mut self, tab_id: String, sql: String, cx: &mut Context<Self>) {
+        let Some(drv) = self.driver.clone() else {
+            return;
+        };
+        let Some(conn) = self.active_connection.clone() else {
+            return;
+        };
+        let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) else {
+            return;
+        };
+        if tab.loading {
+            return;
+        }
+
+        let query_id = Uuid::new_v4().to_string();
+        let db = if self.active_database.is_empty() {
+            None
+        } else {
+            Some(self.active_database.clone())
+        };
+
+        tab.loading = true;
+        tab.error = None;
+        tab.table_ctx = None;
+        tab.edit_target = None;
+        tab.pending_edits.clear();
+        tab.active_query_id = Some(query_id.clone());
+        self.editing_cell = None;
+        self.pending_delete = None;
         cx.notify();
 
         let sql_for_detect = sql.clone();
@@ -1359,6 +1842,21 @@ impl QueryDeckGpui {
                                         .text_color(rgb(env_col))
                                         .child(env_lbl),
                                 )
+                                .when(conn.read_only, |el| {
+                                    el.child(
+                                        div()
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded_sm()
+                                            .bg(rgba(0xf59e0b26))
+                                            .border_1()
+                                            .border_color(rgb(AMBER))
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(AMBER))
+                                            .child("🔒 LECTURE SEULE"),
+                                    )
+                                })
                                 .child(
                                     div()
                                         .text_xs()
@@ -1433,6 +1931,14 @@ impl QueryDeckGpui {
                                 })),
                         )
                         .child(
+                            Button::new("btn-run-script")
+                                .small()
+                                .label("▶▶ Script")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.run_active_script(cx);
+                                })),
+                        )
+                        .child(
                             Button::new("btn-run")
                                 .primary()
                                 .small()
@@ -1456,6 +1962,16 @@ impl QueryDeckGpui {
                     })
                     .when(is_connected, |el| {
                         el.child(
+                            Button::new("btn-reconnect")
+                                .small()
+                                .label("↻ Reconnecter")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some(conn) = this.active_connection.clone() {
+                                        this.connect_saved(conn, cx);
+                                    }
+                                })),
+                        )
+                        .child(
                             Button::new("btn-disconnect")
                                 .small()
                                 .label("Déconnecter")
@@ -1465,12 +1981,26 @@ impl QueryDeckGpui {
                         )
                     })
                     .child(
+                        Button::new("btn-snippets")
+                            .small()
+                            .label("★ Favoris")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.show_snippets = !this.show_snippets;
+                                if this.show_snippets {
+                                    this.show_history = false;
+                                    this.snippets = snippets::list_snippets().unwrap_or_default();
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(
                         Button::new("btn-history")
                             .small()
                             .label("Historique")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.show_history = !this.show_history;
                                 if this.show_history {
+                                    this.show_snippets = false;
                                     this.history_entries =
                                         history::list_history(100).unwrap_or_default();
                                 }
@@ -1573,6 +2103,17 @@ impl QueryDeckGpui {
                                         .text_xs()
                                         .text_color(rgb(AMBER))
                                         .child("…"),
+                                )
+                            })
+                            .when(conn.read_only, |el| {
+                                el.child(
+                                    div()
+                                        .px_1()
+                                        .rounded_sm()
+                                        .bg(rgba(0xf59e0b2a))
+                                        .text_xs()
+                                        .text_color(rgb(AMBER))
+                                        .child("RO"),
                                 )
                             })
                             .when(has_ssh, |el| {
@@ -2892,6 +3433,156 @@ impl QueryDeckGpui {
                     })),
             )
     }
+
+    fn render_snippets(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .w(px(300.))
+            .h_full()
+            .bg(rgb(BG_PANEL))
+            .border_l_1()
+            .border_color(rgb(BORDER))
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .px_3()
+                    .py_2()
+                    .border_b_1()
+                    .border_color(rgb(BORDER))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(TEXT_SUB))
+                            .child(format!("FAVORIS / SNIPPETS ({})", self.snippets.len())),
+                    )
+                    .child(
+                        Button::new("btn-close-snippets")
+                            .small()
+                            .label("✕")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.show_snippets = false;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            // Quick save current tab as snippet
+            .child(
+                div()
+                    .p_2()
+                    .border_b_1()
+                    .border_color(rgb(BORDER))
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .child(Input::new(&self.snippet_title_input).small())
+                    .child(
+                        Button::new("btn-save-snippet")
+                            .primary()
+                            .small()
+                            .label("★ Enregistrer l'onglet actif")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.save_current_tab_as_snippet(window, cx);
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .id("snippets-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .p_2()
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .when(self.snippets.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .p_3()
+                                .text_xs()
+                                .text_color(rgb(TEXT_MUTED))
+                                .child("Aucun favori enregistré. Sauvegarde tes requêtes fréquentes ici."),
+                        )
+                    })
+                    .children(self.snippets.iter().enumerate().map(|(i, snip)| {
+                        let sql_load = snip.sql.clone();
+                        let title_load = snip.title.clone();
+                        let id_del = snip.id.clone();
+                        let eng_tag = snip.engine.map(|e| e.short_tag());
+                        div()
+                            .id(("snip", i))
+                            .p_2()
+                            .rounded_md()
+                            .bg(rgb(BG_APP))
+                            .border_1()
+                            .border_color(rgb(BORDER))
+                            .cursor_pointer()
+                            .hover(|s| s.border_color(rgb(SKY)))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.add_tab(
+                                    Some(title_load.clone()),
+                                    sql_load.clone(),
+                                    window,
+                                    cx,
+                                );
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .overflow_hidden()
+                                            .children(eng_tag.map(|tag| {
+                                                div()
+                                                    .px_1()
+                                                    .rounded_sm()
+                                                    .bg(rgb(BG_HOVER))
+                                                    .text_xs()
+                                                    .text_color(rgb(SKY))
+                                                    .child(tag)
+                                            }))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(TEXT_MAIN))
+                                                    .truncate()
+                                                    .child(snip.title.clone()),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(("snip-del", i))
+                                            .px_1()
+                                            .text_xs()
+                                            .text_color(rgb(TEXT_MUTED))
+                                            .hover(|s| s.text_color(rgb(RED)))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.delete_saved_snippet(id_del.clone(), cx);
+                                            }))
+                                            .child("✕"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .mt_1()
+                                    .text_xs()
+                                    .text_color(rgb(TEXT_SUB))
+                                    .child(preview_str(&snip.sql)),
+                            )
+                    })),
+            )
+    }
 }
 
 impl Render for QueryDeckGpui {
@@ -2952,6 +3643,12 @@ impl Render for QueryDeckGpui {
             }))
             .on_action(cx.listener(|this, _: &FormatSql, window, cx| {
                 this.format_active_sql(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenSqlFile, window, cx| {
+                this.open_sql_file(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SaveSqlFile, _, cx| {
+                this.save_sql_file(cx);
             }))
             .child(self.render_header(cx))
             .child(
@@ -3037,6 +3734,23 @@ impl Render for QueryDeckGpui {
                                                 this.add_tab(None, String::new(), window, cx);
                                             }),
                                         ),
+                                    )
+                                    .child(div().flex_1())
+                                    .child(
+                                        Button::new("btn-open-sql")
+                                            .small()
+                                            .label("Ouvrir .sql")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.open_sql_file(window, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("btn-save-sql")
+                                            .small()
+                                            .label("Enregistrer")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.save_sql_file(cx);
+                                            })),
                                     ),
                             )
                             // Global error
@@ -3138,7 +3852,8 @@ impl Render for QueryDeckGpui {
                                 }))
                             }),
                     )
-                    .when(self.show_history, |el| el.child(self.render_history(cx))),
+                    .when(self.show_history, |el| el.child(self.render_history(cx)))
+                    .when(self.show_snippets, |el| el.child(self.render_snippets(cx))),
             )
             // Status bar
             .child(
@@ -3198,6 +3913,12 @@ impl Render for QueryDeckGpui {
                     },
                     |this, cx| {
                         if let Some(m) = &mut this.conn_modal {
+                            m.read_only = !m.read_only;
+                        }
+                        cx.notify();
+                    },
+                    |this, cx| {
+                        if let Some(m) = &mut this.conn_modal {
                             m.ssh_enabled = !m.ssh_enabled;
                         }
                         cx.notify();
@@ -3223,6 +3944,145 @@ impl Render for QueryDeckGpui {
                     },
                     |this, window, cx| this.submit_insert_row(window, cx),
                 )
+            }))
+            .children(self.pending_dangerous_query.as_ref().map(|pending| {
+                let is_prod = pending.env == EnvironmentTag::Prod;
+                let accent = if is_prod { RED } else { AMBER };
+                let (env_lbl, _) = env_badge(&pending.env);
+                let title = if is_prod {
+                    "Requête sensible en PRODUCTION"
+                } else {
+                    "Requête sensible en STAGING"
+                };
+                div()
+                    .absolute()
+                    .inset_0()
+                    .bg(rgba(0x000000bb))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        div()
+                            .w(px(540.))
+                            .rounded_lg()
+                            .bg(rgb(BG_PANEL))
+                            .border_2()
+                            .border_color(rgb(accent))
+                            .shadow_xl()
+                            .flex()
+                            .flex_col()
+                            // Header
+                            .child(
+                                div()
+                                    .px_4()
+                                    .py_3()
+                                    .border_b_1()
+                                    .border_color(rgb(BORDER))
+                                    .bg(if is_prod {
+                                        rgba(0x7f1d1d44)
+                                    } else {
+                                        rgba(0x78350f44)
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .px_1p5()
+                                                    .py_0p5()
+                                                    .rounded_sm()
+                                                    .bg(rgb(accent))
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(rgb(BG_APP))
+                                                    .child(env_lbl),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(TEXT_MAIN))
+                                                    .child(title),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(TEXT_SUB))
+                                            .child(pending.conn_name.clone()),
+                                    ),
+                            )
+                            // Body
+                            .child(
+                                div()
+                                    .p_4()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_3()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_1()
+                                            .children(pending.reasons.iter().map(|r| {
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(rgb(accent))
+                                                    .child(format!("⚠ {r}"))
+                                            })),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("danger-sql-preview")
+                                            .max_h(px(180.))
+                                            .overflow_y_scroll()
+                                            .p_3()
+                                            .rounded_md()
+                                            .bg(rgb(BG_APP))
+                                            .border_1()
+                                            .border_color(rgb(BORDER))
+                                            .text_xs()
+                                            .text_color(rgb(TEXT_MAIN))
+                                            .child(pending.sql.clone()),
+                                    ),
+                            )
+                            // Footer
+                            .child(
+                                div()
+                                    .px_4()
+                                    .py_3()
+                                    .border_t_1()
+                                    .border_color(rgb(BORDER))
+                                    .flex()
+                                    .items_center()
+                                    .justify_end()
+                                    .gap_2()
+                                    .child(
+                                        Button::new("btn-danger-cancel")
+                                            .small()
+                                            .label("Annuler")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.pending_dangerous_query = None;
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("btn-danger-confirm")
+                                            .danger()
+                                            .small()
+                                            .label("Exécuter quand même")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.confirm_dangerous_query(cx);
+                                            })),
+                                    ),
+                            ),
+                    )
             }))
     }
 }
@@ -3490,6 +4350,8 @@ fn main() {
             KeyBinding::new("ctrl-w", CloseTab, None),
             KeyBinding::new("escape", CancelEdit, None),
             KeyBinding::new("ctrl-shift-f", FormatSql, None),
+            KeyBinding::new("ctrl-o", OpenSqlFile, None),
+            KeyBinding::new("ctrl-s", SaveSqlFile, None),
         ]);
 
         let options = WindowOptions {

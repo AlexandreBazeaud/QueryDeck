@@ -83,6 +83,8 @@ pub struct ConnectionConfig {
     pub has_password: bool,
     pub database: Option<String>,
     pub environment: EnvironmentTag,
+    #[serde(default)]
+    pub read_only: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssh_tunnel: Option<SshTunnelConfig>,
 }

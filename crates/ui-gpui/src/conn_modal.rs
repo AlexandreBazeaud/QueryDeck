@@ -20,6 +20,7 @@ const TEXT_SUB: u32 = 0xa1a1aa;
 const TEXT_MUTED: u32 = 0x71717a;
 const SKY: u32 = 0x38bdf8;
 const EMERALD: u32 = 0x34d399;
+const AMBER: u32 = 0xfbbf24;
 const RED: u32 = 0xf87171;
 
 pub struct ConnModalState {
@@ -27,6 +28,7 @@ pub struct ConnModalState {
     pub has_password: bool,
     pub engine: DbEngine,
     pub environment: EnvironmentTag,
+    pub read_only: bool,
     pub ssh_enabled: bool,
 
     pub name: Entity<InputState>,
@@ -59,6 +61,7 @@ impl ConnModalState {
             has_password: false,
             engine: DbEngine::MariaDb,
             environment: EnvironmentTag::Local,
+            read_only: false,
             ssh_enabled: false,
             name: cx.new(|cx| InputState::new(window, cx).default_value("MariaDB Local")),
             group: cx.new(|cx| InputState::new(window, cx).placeholder("Ex: Perso, Clients, Prod")),
@@ -97,6 +100,7 @@ impl ConnModalState {
             has_password: cfg.has_password,
             engine: cfg.engine,
             environment: cfg.environment.clone(),
+            read_only: cfg.read_only,
             ssh_enabled: ssh.map(|s| s.enabled).unwrap_or(false),
             name: cx.new(|cx| InputState::new(window, cx).default_value(cfg.name.clone())),
             group: cx.new(|cx| {
@@ -301,6 +305,7 @@ impl ConnModalState {
                 Some(db_val)
             },
             environment: self.environment.clone(),
+            read_only: self.read_only,
             ssh_tunnel,
         })
     }
@@ -312,6 +317,7 @@ pub fn render_conn_modal<V: 'static>(
     on_close: impl Fn(&mut V, &mut Context<V>) + 'static,
     on_set_engine: impl Fn(&mut V, DbEngine, &mut Window, &mut Context<V>) + Clone + 'static,
     on_set_env: impl Fn(&mut V, EnvironmentTag, &mut Context<V>) + Clone + 'static,
+    on_toggle_read_only: impl Fn(&mut V, &mut Context<V>) + 'static,
     on_toggle_ssh: impl Fn(&mut V, &mut Context<V>) + 'static,
     on_browse_tns: impl Fn(&mut V, &mut Context<V>) + 'static,
     on_pick_tns: impl Fn(&mut V, TnsEntry, &mut Window, &mut Context<V>) + Clone + 'static,
@@ -592,33 +598,79 @@ pub fn render_conn_modal<V: 'static>(
                         .child(
                             div()
                                 .flex()
-                                .flex_col()
-                                .gap_1()
-                                .child(field_label("Environnement"))
+                                .items_end()
+                                .justify_between()
+                                .gap_2()
                                 .child(
-                                    div().flex().gap_1p5().children(envs.into_iter().enumerate().map(
-                                        |(i, (lbl, env))| {
-                                            let active = modal.environment == env;
-                                            let cb = on_set_env.clone();
-                                            div()
-                                                .id(("env-btn", i))
-                                                .px_2p5()
-                                                .py_1()
-                                                .rounded_sm()
-                                                .cursor_pointer()
-                                                .text_xs()
-                                                .bg(rgb(if active { SKY } else { BG_HOVER }))
-                                                .text_color(rgb(if active {
-                                                    BG_APP
-                                                } else {
-                                                    TEXT_SUB
-                                                }))
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    cb(this, env.clone(), cx);
-                                                }))
-                                                .child(lbl)
-                                        },
-                                    )),
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .child(field_label("Environnement"))
+                                        .child(
+                                            div().flex().gap_1p5().children(
+                                                envs.into_iter().enumerate().map(|(i, (lbl, env))| {
+                                                    let active = modal.environment == env;
+                                                    let cb = on_set_env.clone();
+                                                    div()
+                                                        .id(("env-btn", i))
+                                                        .px_2p5()
+                                                        .py_1()
+                                                        .rounded_sm()
+                                                        .cursor_pointer()
+                                                        .text_xs()
+                                                        .bg(rgb(if active {
+                                                            SKY
+                                                        } else {
+                                                            BG_HOVER
+                                                        }))
+                                                        .text_color(rgb(if active {
+                                                            BG_APP
+                                                        } else {
+                                                            TEXT_SUB
+                                                        }))
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                cb(this, env.clone(), cx);
+                                                            },
+                                                        ))
+                                                        .child(lbl)
+                                                }),
+                                            ),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id("btn-toggle-readonly")
+                                        .px_2p5()
+                                        .py_1()
+                                        .rounded_sm()
+                                        .cursor_pointer()
+                                        .text_xs()
+                                        .border_1()
+                                        .border_color(rgb(if modal.read_only {
+                                            AMBER
+                                        } else {
+                                            BORDER
+                                        }))
+                                        .bg(rgb(if modal.read_only {
+                                            0x451a03
+                                        } else {
+                                            BG_HOVER
+                                        }))
+                                        .text_color(rgb(if modal.read_only {
+                                            AMBER
+                                        } else {
+                                            TEXT_SUB
+                                        }))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            on_toggle_read_only(this, cx);
+                                        }))
+                                        .child(if modal.read_only {
+                                            "🔒 Lecture seule ✓"
+                                        } else {
+                                            "Lecture seule"
+                                        }),
                                 ),
                         )
                         // Host + Port (hidden for SQLite)

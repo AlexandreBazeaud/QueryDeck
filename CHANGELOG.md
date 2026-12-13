@@ -2,6 +2,21 @@
 
 All notable changes to **QueryDeck** are documented in this file.
 
+## [v0.5.0] - 2026-12-13
+
+### Added
+- **Production & Staging Safety Guards**:
+  - Static SQL risk analyzer (comment- and string-literal-aware) that intercepts `DROP`, `TRUNCATE`, `ALTER`, and `DELETE` / `UPDATE` without a `WHERE` clause on **`PROD`** and **`STAGING`** connections, displaying a confirmation modal with risk reasons and exact SQL preview before execution.
+  - **Read-Only mode** per connection profile (`🔒 Lecture seule` toggle in connection modal, `RO` badge in sidebar and `🔒 LECTURE SEULE` badge in header): blocks write SQL statements and automatically disables inline grid editing, `+ Ligne`, and `Supprimer`.
+- **SQL Productivity & Files**:
+  - **Open / Save `.sql` scripts** via native Windows file dialogs (`Ctrl+O` / `Ctrl+S` and toolbar buttons).
+  - **Saved Favorites / Snippets** (`★ Favoris` side drawer persisted in `%APPDATA%\QueryDeck\snippets.json`) to save and reopen frequent queries in one click.
+  - **Multi-statement script runner (`▶▶ Script`)**: splits and runs `;`-separated scripts sequentially with full Read-Only / Prod safety checks, history logging, DDL schema refresh, and a per-statement execution report grid.
+  - **Automatic session restoration**: remembers open SQL tabs, contents, linked file paths, and active tab across restarts (`%APPDATA%\QueryDeck\session.json`).
+- **Transparent Auto-Reconnect**:
+  - Automatic one-shot reconnection and retry across all network DBMS drivers (MariaDB, PostgreSQL, SQL Server, Oracle, and SSH tunnels) when idle connections or tunnels time out (`ORA-03113`, `ORA-02396`, `server has gone away`, `broken pipe`, `pool timed out`, `os error 10054`, etc.).
+  - Proactive connection pool `max_lifetime` recycling and a one-click **`↻ Reconnecter`** button in the header bar.
+
 ## [v0.4.0] - 2026-12-04
 
 ### Added

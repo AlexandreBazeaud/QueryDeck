@@ -74,6 +74,7 @@ impl PostgresDriver {
             .max_connections(8)
             .acquire_timeout(Duration::from_secs(8))
             .idle_timeout(Duration::from_secs(60))
+            .max_lifetime(Duration::from_secs(600))
             .test_before_acquire(true)
             .connect_with(opts)
             .await?;
