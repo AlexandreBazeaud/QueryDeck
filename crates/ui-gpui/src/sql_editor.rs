@@ -487,9 +487,9 @@ fn split_sql_statements(sql: &str) -> Vec<(Range<usize>, &str)> {
 
     while i < len {
         let b = bytes[i];
-        // Skip -- line comment
-        if b == b'-' && i + 1 < len && bytes[i + 1] == b'-' {
-            i += 2;
+        // Skip -- or # line comment
+        if (b == b'-' && i + 1 < len && bytes[i + 1] == b'-') || b == b'#' {
+            i += if b == b'#' { 1 } else { 2 };
             while i < len && bytes[i] != b'\n' {
                 i += 1;
             }

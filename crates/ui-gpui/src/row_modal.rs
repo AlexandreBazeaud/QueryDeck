@@ -214,11 +214,31 @@ pub fn render_insert_row_modal<V: 'static>(
                                 .child(preview_sql),
                         )
                         .children(modal.error.clone().map(|err| {
+                            let err_copy = err.clone();
                             div()
                                 .mt_1()
-                                .text_xs()
-                                .text_color(rgb(RED))
-                                .child(err)
+                                .flex()
+                                .items_start()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_xs()
+                                        .text_color(rgb(RED))
+                                        .child(err),
+                                )
+                                .child(
+                                    Button::new("btn-copy-row-err")
+                                        .small()
+                                        .label("Copier")
+                                        .on_click(cx.listener(move |_, _, _, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                err_copy.clone(),
+                                            ));
+                                        })),
+                                )
                         })),
                 )
                 // Footer

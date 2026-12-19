@@ -839,6 +839,7 @@ pub fn render_conn_modal<V: 'static>(
                                 Ok(m) => (true, m.clone()),
                                 Err(e) => (false, e.clone()),
                             };
+                            let msg_copy = msg.clone();
                             div()
                                 .p_2()
                                 .rounded_sm()
@@ -849,9 +850,30 @@ pub fn render_conn_modal<V: 'static>(
                                 })
                                 .border_1()
                                 .border_color(rgb(if ok { EMERALD } else { RED }))
-                                .text_xs()
-                                .text_color(rgb(if ok { EMERALD } else { RED }))
-                                .child(msg)
+                                .flex()
+                                .items_start()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_xs()
+                                        .text_color(rgb(if ok { EMERALD } else { RED }))
+                                        .child(msg),
+                                )
+                                .when(!ok, |el| {
+                                    el.child(
+                                        Button::new("btn-copy-conn-err")
+                                            .small()
+                                            .label("Copier")
+                                            .on_click(cx.listener(move |_, _, _, cx| {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    msg_copy.clone(),
+                                                ));
+                                            })),
+                                    )
+                                })
                         })),
                 )
                 // Footer

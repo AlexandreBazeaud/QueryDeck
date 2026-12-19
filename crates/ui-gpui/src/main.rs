@@ -1350,9 +1350,11 @@ impl QueryDeckGpui {
 
         let tab_id = tab.id.clone();
         let sql = extract_statement_at_cursor(&tab.sql, selected_range);
-        if sql.trim().is_empty() {
+        let stmts = split_executable_statements(&sql);
+        if stmts.is_empty() {
             return;
         }
+        let is_multi = stmts.len() > 1;
 
         if conn.read_only && is_write_sql(&sql) {
             tab.error = Some(
@@ -1371,7 +1373,7 @@ impl QueryDeckGpui {
                     reasons,
                     env: conn.environment.clone(),
                     conn_name: conn.name.clone(),
-                    run_as_script: false,
+                    run_as_script: is_multi,
                 });
                 cx.notify();
                 return;
@@ -1379,7 +1381,11 @@ impl QueryDeckGpui {
         }
 
         self.persist_session();
-        self.execute_query_now(tab_id, sql, cx);
+        if is_multi {
+            self.execute_script_now(tab_id, stmts, cx);
+        } else {
+            self.execute_query_now(tab_id, stmts[0].clone(), cx);
+        }
     }
 
     fn run_active_script(&mut self, cx: &mut Context<Self>) {
@@ -2550,6 +2556,7 @@ impl QueryDeckGpui {
         let tab = &self.tabs[self.active_tab_idx];
 
         if let Some(err) = &tab.error {
+            let err_copy = err.clone();
             return div()
                 .flex_1()
                 .p_4()
@@ -2560,9 +2567,30 @@ impl QueryDeckGpui {
                         .bg(rgba(0x7f1d1d44))
                         .border_1()
                         .border_color(rgb(RED))
-                        .text_xs()
-                        .text_color(rgb(RED))
-                        .child(err.clone()),
+                        .flex()
+                        .items_start()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .text_color(rgb(RED))
+                                .child(err.clone()),
+                        )
+                        .child(
+                            Button::new("btn-copy-res-err")
+                                .small()
+                                .label("Copier")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        err_copy.clone(),
+                                    ));
+                                    this.toast = Some("Erreur copiée".into());
+                                    cx.notify();
+                                })),
+                        ),
                 )
                 .into_any_element();
         }
@@ -3755,6 +3783,7 @@ impl Render for QueryDeckGpui {
                             )
                             // Global error
                             .children(self.global_error.clone().map(|err| {
+                                let err_copy = err.clone();
                                 div()
                                     .px_3()
                                     .py_1p5()
@@ -3762,17 +3791,43 @@ impl Render for QueryDeckGpui {
                                     .border_b_1()
                                     .border_color(rgb(RED))
                                     .flex()
+                                    .items_center()
                                     .justify_between()
+                                    .gap_2()
                                     .text_xs()
                                     .text_color(rgb(RED))
-                                    .child(err)
+                                    .child(div().flex_1().min_w_0().child(err))
                                     .child(
-                                        Button::new("err-dismiss").small().label("✕").on_click(
-                                            cx.listener(|this, _, _, cx| {
-                                                this.global_error = None;
-                                                cx.notify();
-                                            }),
-                                        ),
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .child(
+                                                Button::new("err-copy")
+                                                    .small()
+                                                    .label("Copier")
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            cx.write_to_clipboard(
+                                                                ClipboardItem::new_string(
+                                                                    err_copy.clone(),
+                                                                ),
+                                                            );
+                                                            this.toast =
+                                                                Some("Erreur copiée".into());
+                                                            cx.notify();
+                                                        },
+                                                    )),
+                                            )
+                                            .child(
+                                                Button::new("err-dismiss")
+                                                    .small()
+                                                    .label("✕")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.global_error = None;
+                                                        cx.notify();
+                                                    })),
+                                            ),
                                     )
                             }))
                             // Code Editor: full height when no SELECT table results; draggable split otherwise
@@ -3824,6 +3879,7 @@ impl Render for QueryDeckGpui {
                             .when(!has_table_results, |el| {
                                 let tab = &self.tabs[self.active_tab_idx];
                                 el.children(tab.error.clone().map(|err| {
+                                    let err_copy = err.clone();
                                     div()
                                         .max_h(px(140.))
                                         .id("dml-err")
@@ -3832,9 +3888,32 @@ impl Render for QueryDeckGpui {
                                         .bg(rgba(0x7f1d1d44))
                                         .border_t_1()
                                         .border_color(rgb(RED))
-                                        .text_xs()
-                                        .text_color(rgb(RED))
-                                        .child(err)
+                                        .flex()
+                                        .items_start()
+                                        .justify_between()
+                                        .gap_3()
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .text_xs()
+                                                .text_color(rgb(RED))
+                                                .child(err),
+                                        )
+                                        .child(
+                                            Button::new("btn-copy-dml-err")
+                                                .small()
+                                                .label("Copier")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.write_to_clipboard(
+                                                        ClipboardItem::new_string(
+                                                            err_copy.clone(),
+                                                        ),
+                                                    );
+                                                    this.toast = Some("Erreur copiée".into());
+                                                    cx.notify();
+                                                })),
+                                        )
                                 }))
                                 .children(tab.result.as_ref().map(|r| {
                                     div()

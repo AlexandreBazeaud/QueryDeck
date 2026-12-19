@@ -2,6 +2,15 @@
 
 All notable changes to **QueryDeck** are documented in this file.
 
+## [v0.5.1] - 2026-12-19
+
+### Added
+- **Copyable error messages**: added a one-click **`Copier`** button on every error banner across QueryDeck (query result errors, DML/DDL error panel, global error bar, connection test errors, and row insert errors).
+
+### Fixed
+- **Multi-statement execution via `▶ Exécuter (Ctrl+Enter)`**: selecting multiple `;`-separated queries and pressing `Ctrl+Enter` (or clicking `▶ Exécuter`) now automatically splits and runs them sequentially instead of sending the whole block in a single driver call.
+- **SQL statement splitter**: now properly ignores `#` line comments (MariaDB / MySQL) and strips trailing `;` for Oracle compatibility.
+
 ## [v0.5.0] - 2026-12-13
 
 ### Added
