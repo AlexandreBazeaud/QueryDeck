@@ -2,6 +2,12 @@
 
 All notable changes to **QueryDeck** are documented in this file.
 
+## [v0.5.2] - 2026-12-20
+
+### Added
+- **Windows application icon & metadata**: designed a custom multi-resolution QueryDeck icon (`16px`–`256px`) and embedded it into `querydeck-gpui.exe` via `build.rs` (`winresource`, resource ID `1`) so it appears in Windows Explorer, the taskbar, Alt+Tab, Start Menu, and the GPUI window titlebar.
+- **Windows Start Menu installer script**: added `scripts/install-windows.ps1` to install `QueryDeck.exe` into `%LOCALAPPDATA%\Programs\QueryDeck\`, create the Start Menu shortcut (`QueryDeck.lnk`), and register `App Paths` (`Win+R` → `QueryDeck`).
+
 ## [v0.5.1] - 2026-12-19
 
 ### Added
