@@ -540,6 +540,15 @@ fn extract_cell(row: &MySqlRow, idx: usize, type_name: &str) -> CellValue {
             .try_get::<bool, _>(idx)
             .map(CellValue::Bool)
             .unwrap_or(CellValue::Null),
+        "BIT" => row
+            .try_get::<u64, _>(idx)
+            .map(CellValue::UInt)
+            .or_else(|_| row.try_get::<bool, _>(idx).map(CellValue::Bool))
+            .or_else(|_| {
+                row.try_get::<Vec<u8>, _>(idx)
+                    .map(|b| CellValue::UInt(decode_bit_bytes(&b)))
+            })
+            .unwrap_or(CellValue::Null),
         "TINYINT" | "SMALLINT" | "INT" | "MEDIUMINT" | "BIGINT" => row
             .try_get::<i64, _>(idx)
             .map(CellValue::Int)
@@ -573,9 +582,15 @@ fn extract_cell(row: &MySqlRow, idx: usize, type_name: &str) -> CellValue {
             .try_get::<serde_json::Value, _>(idx)
             .map(|v| CellValue::Json(v.to_string()))
             .unwrap_or(CellValue::Null),
+        // MySQL/MariaDB reports VARCHAR/CHAR/TEXT columns with *_bin collation
+        // (e.g. utf8mb3_bin, ascii_bin) as VARBINARY/BINARY/BLOB because of BINARY_FLAG.
+        // Decode valid UTF-8 payloads as Text so they display and dump properly.
         "BLOB" | "TINYBLOB" | "MEDIUMBLOB" | "LONGBLOB" | "BINARY" | "VARBINARY" => row
             .try_get::<Vec<u8>, _>(idx)
-            .map(|b| CellValue::Bytes(b.len()))
+            .map(|b| match String::from_utf8(b) {
+                Ok(s) => CellValue::Text(s),
+                Err(e) => CellValue::Bytes(e.into_bytes().len()),
+            })
             .unwrap_or(CellValue::Null),
         _ => row
             .try_get::<String, _>(idx)
@@ -588,5 +603,26 @@ fn extract_cell(row: &MySqlRow, idx: usize, type_name: &str) -> CellValue {
                     })
             })
             .unwrap_or(CellValue::Null),
+    }
+}
+
+fn decode_bit_bytes(bytes: &[u8]) -> u64 {
+    let mut val = 0u64;
+    for b in bytes.iter().take(8) {
+        val = (val << 8) | (*b as u64);
+    }
+    val
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_mysql_bit_bytes_big_endian() {
+        assert_eq!(decode_bit_bytes(&[0]), 0);
+        assert_eq!(decode_bit_bytes(&[1]), 1);
+        assert_eq!(decode_bit_bytes(&[0x01, 0x05]), 261);
+        assert_eq!(decode_bit_bytes(&[]), 0);
     }
 }

@@ -2,6 +2,12 @@
 
 All notable changes to **QueryDeck** are documented in this file.
 
+## [v0.6.1] - 2026-12-28
+
+### Fixed
+- **MariaDB / MySQL `BIT` column decoding**: fixed `BIT(n)` columns being serialized as `NULL` in both the results grid and SQL dumps by decoding them as `u64` / `bool` (with big-endian byte fallback).
+- **MariaDB / MySQL `*_bin` collation text decoding**: fixed `VARCHAR`/`CHAR`/`TEXT` columns using binary collations (e.g. `utf8mb3_bin`, `ascii_bin`) being exported as `NULL /* BLOB (n bytes) */` by decoding valid UTF-8 payloads as `CellValue::Text` instead of discarding them as byte lengths.
+
 ## [v0.6.0] - 2026-12-28
 
 ### Added
