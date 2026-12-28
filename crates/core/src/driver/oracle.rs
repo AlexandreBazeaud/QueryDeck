@@ -610,6 +610,44 @@ impl DatabaseDriver for OracleDriver {
         .map_err(|e| CoreError::Oracle(e.to_string()))?
     }
 
+    async fn get_table_ddl(
+        &self,
+        _database: &str,
+        table: &str,
+        kind: &str,
+    ) -> CoreResult<Option<String>> {
+        let conn = self.conn.clone();
+        let table = table.to_string();
+        let obj_type = if kind.eq_ignore_ascii_case("VIEW") {
+            "VIEW"
+        } else {
+            "TABLE"
+        };
+        let obj_type = obj_type.to_string();
+        tokio::task::spawn_blocking(move || {
+            let guard = conn
+                .lock()
+                .map_err(|_| CoreError::Oracle("Lock Oracle corrompu.".into()))?;
+            let sql = "SELECT DBMS_METADATA.GET_DDL(:1, :2) FROM DUAL";
+            let res = guard.query_row_as::<String>(sql, &[&obj_type, &table]);
+            match res {
+                Ok(ddl) => {
+                    let trimmed = ddl.trim();
+                    if trimmed.is_empty() {
+                        Ok(None)
+                    } else if trimmed.ends_with(';') {
+                        Ok(Some(trimmed.to_string()))
+                    } else {
+                        Ok(Some(format!("{trimmed};")))
+                    }
+                }
+                Err(_) => Ok(None),
+            }
+        })
+        .await
+        .map_err(|e| CoreError::Oracle(e.to_string()))?
+    }
+
     async fn close(&self) {
         let conn = self.conn.clone();
         let _ = tokio::task::spawn_blocking(move || {

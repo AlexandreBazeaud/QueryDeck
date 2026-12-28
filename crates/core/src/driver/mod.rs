@@ -38,6 +38,15 @@ pub trait DatabaseDriver: Send + Sync {
     async fn update_cell(&self, req: &CellUpdateRequest) -> CoreResult<u64>;
     async fn insert_row(&self, req: &RowInsertRequest) -> CoreResult<u64>;
     async fn delete_row(&self, req: &RowDeleteRequest) -> CoreResult<u64>;
+    /// Returns the native CREATE TABLE / CREATE VIEW DDL when supported by the engine.
+    async fn get_table_ddl(
+        &self,
+        _database: &str,
+        _table: &str,
+        _kind: &str,
+    ) -> CoreResult<Option<String>> {
+        Ok(None)
+    }
     async fn close(&self);
 }
 
@@ -214,6 +223,23 @@ impl DatabaseDriver for ReconnectingDriver {
             Err(e) if is_connection_lost_error(&e) => {
                 let fresh = self.reconnect_if_stale(epoch).await?;
                 fresh.delete_row(req).await
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn get_table_ddl(
+        &self,
+        database: &str,
+        table: &str,
+        kind: &str,
+    ) -> CoreResult<Option<String>> {
+        let (epoch, drv) = self.current().await;
+        match drv.get_table_ddl(database, table, kind).await {
+            Ok(v) => Ok(v),
+            Err(e) if is_connection_lost_error(&e) => {
+                let fresh = self.reconnect_if_stale(epoch).await?;
+                fresh.get_table_ddl(database, table, kind).await
             }
             Err(e) => Err(e),
         }

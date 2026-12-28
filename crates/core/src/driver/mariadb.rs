@@ -479,6 +479,37 @@ impl DatabaseDriver for MariaDbDriver {
         Ok(done.rows_affected())
     }
 
+    async fn get_table_ddl(
+        &self,
+        database: &str,
+        table: &str,
+        kind: &str,
+    ) -> CoreResult<Option<String>> {
+        let obj = if kind.eq_ignore_ascii_case("VIEW") {
+            "VIEW"
+        } else {
+            "TABLE"
+        };
+        let target = if database.is_empty() {
+            quote_ident(table)
+        } else {
+            format!("{}.{}", quote_ident(database), quote_ident(table))
+        };
+        let sql = format!("SHOW CREATE {obj} {target}");
+        let row = sqlx::query(&sql).fetch_optional(&self.pool).await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        // Column 1 is "Create Table" or "Create View"
+        let ddl: String = row.try_get(1)?;
+        let trimmed = ddl.trim();
+        if trimmed.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(format!("{trimmed};")))
+        }
+    }
+
     async fn close(&self) {
         self.pool.close().await;
     }

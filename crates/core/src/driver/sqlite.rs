@@ -365,6 +365,31 @@ impl DatabaseDriver for SqliteDriver {
         Ok(done.rows_affected())
     }
 
+    async fn get_table_ddl(
+        &self,
+        _database: &str,
+        table: &str,
+        _kind: &str,
+    ) -> CoreResult<Option<String>> {
+        let ddl: Option<String> = sqlx::query_scalar(
+            "SELECT sql FROM sqlite_master WHERE name = ? AND type IN ('table', 'view') LIMIT 1",
+        )
+        .bind(table)
+        .fetch_optional(&self.pool)
+        .await?
+        .flatten();
+        Ok(ddl.and_then(|s| {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else if trimmed.ends_with(';') {
+                Some(trimmed.to_string())
+            } else {
+                Some(format!("{trimmed};"))
+            }
+        }))
+    }
+
     async fn close(&self) {
         self.pool.close().await;
     }

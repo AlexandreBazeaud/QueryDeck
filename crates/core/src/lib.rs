@@ -1,4 +1,5 @@
 pub mod driver;
+pub mod dump;
 pub mod error;
 pub mod history;
 pub mod model;
@@ -9,6 +10,7 @@ pub mod storage;
 pub mod tns;
 pub mod tunnel;
 
+pub use dump::{dump_database, DumpMode, DumpOptions, DumpProgress, DumpStats};
 pub use error::{CoreError, CoreResult};
 pub use history::QueryHistoryEntry;
 pub use model::*;

@@ -2,6 +2,16 @@
 
 All notable changes to **QueryDeck** are documented in this file.
 
+## [v0.6.0] - 2026-12-28
+
+### Added
+- **Native Rust SQL Database Dump** (works across all 5 engines: MariaDB / MySQL, PostgreSQL, SQLite, SQL Server, and Oracle — no external CLI tools required, supports built-in SSH tunnels):
+  - New **`Dump`** button in the sidebar next to the schema refresh button (`↻`).
+  - Dedicated modal to choose dump mode (**Schema + Data**, **Schema only**, or **Data only**), toggle **`DROP TABLE / VIEW IF EXISTS`**, and select specific tables/views (`Tout` / `Aucune`, view badges, estimated row counts).
+  - Native DDL extraction via `SHOW CREATE TABLE`/`VIEW` (MariaDB), `sqlite_master` (SQLite), and `DBMS_METADATA.GET_DDL` (Oracle), with automatic schema-based `CREATE TABLE` fallback (PostgreSQL, SQL Server, or restricted accounts).
+  - Engine-specific identifier quoting, literal escaping, `FOREIGN_KEY_CHECKS` / `PRAGMA foreign_keys` guards, and batched `INSERT` statements (single-row for Oracle).
+  - Streaming file writer (`BufWriter`, paginated reads), live table/row progress indicator, and one-click cancellation (**Arrêter le dump**).
+
 ## [v0.5.2] - 2026-12-20
 
 ### Added

@@ -1,16 +1,19 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod conn_modal;
+mod dump_modal;
 mod row_modal;
 mod sql_editor;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
 use conn_modal::{render_conn_modal, ConnModalState};
+use dump_modal::{render_dump_modal, DumpModalState};
 use gpui_kit::base::Disableable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Editor, EditorState, Input, InputEvent, InputState};
@@ -21,10 +24,10 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use querydeck_core::driver::{self, DatabaseDriver};
 use querydeck_core::{
-    analyze_sql_risk, history, is_write_sql, session, snippets, storage, CellUpdateRequest,
-    CellValue, ColumnMeta, ConnectionConfig, DatabaseMeta, DbEngine, EnvironmentTag,
-    QueryHistoryEntry, QueryResult, ResultColumn, RowDeleteRequest, SavedSession, SavedSnippet,
-    SavedTab, SchemaTree, ServerInfo, SqlRisk, TablePageResult,
+    analyze_sql_risk, dump_database, history, is_write_sql, session, snippets, storage,
+    CellUpdateRequest, CellValue, ColumnMeta, ConnectionConfig, DatabaseMeta, DbEngine, DumpMode,
+    DumpOptions, EnvironmentTag, QueryHistoryEntry, QueryResult, ResultColumn, RowDeleteRequest,
+    SavedSession, SavedSnippet, SavedTab, SchemaTree, ServerInfo, SqlRisk, TablePageResult,
 };
 use row_modal::{
     format_delete_sql, format_insert_sql, render_insert_row_modal, result_to_json,
@@ -163,6 +166,7 @@ struct QueryDeckGpui {
     snippets: Vec<SavedSnippet>,
     toast: Option<String>,
     conn_modal: Option<ConnModalState>,
+    dump_modal: Option<DumpModalState>,
     insert_modal: Option<InsertRowModalState>,
     pending_delete: Option<RowDeleteRequest>,
     pending_dangerous_query: Option<PendingDangerousQuery>,
@@ -274,6 +278,7 @@ impl QueryDeckGpui {
             snippets: saved_snippets,
             toast: None,
             conn_modal: None,
+            dump_modal: None,
             insert_modal: None,
             pending_delete: None,
             pending_dangerous_query: None,
@@ -549,6 +554,138 @@ impl QueryDeckGpui {
                         cx.notify();
                     }
                 }
+            });
+        })
+        .detach();
+    }
+
+    fn open_dump_modal(&mut self, cx: &mut Context<Self>) {
+        let Some(conn) = self.active_connection.as_ref() else {
+            return;
+        };
+        let Some(schema) = self.schema.as_ref() else {
+            self.toast = Some("Aucun schéma chargé pour le dump.".into());
+            cx.notify();
+            return;
+        };
+        let db = if self.active_database.is_empty() {
+            schema.database.clone()
+        } else {
+            self.active_database.clone()
+        };
+        self.dump_modal = Some(DumpModalState::new(db, conn.engine, schema));
+        cx.notify();
+    }
+
+    fn start_database_dump(&mut self, cx: &mut Context<Self>) {
+        let (Some(driver), Some(schema), Some(modal)) =
+            (self.driver.clone(), self.schema.clone(), self.dump_modal.as_ref())
+        else {
+            return;
+        };
+        if modal.running || modal.selected.is_empty() {
+            return;
+        }
+
+        let safe_db = if modal.database.trim().is_empty() {
+            "database".to_string()
+        } else {
+            modal
+                .database
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .collect()
+        };
+        let suggested = format!("{safe_db}_dump.sql");
+        let start_dir = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+        let receiver = cx.prompt_for_new_path(&start_dir, Some(&suggested));
+
+        let mut options = DumpOptions::new(
+            modal.database.clone(),
+            modal.engine,
+            modal.selected.iter().cloned().collect(),
+        );
+        options.mode = modal.mode;
+        options.include_drop = modal.include_drop;
+
+        let rt = self.rt.clone();
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(path))) = receiver.await else {
+                return;
+            };
+
+            let cancel_flag = Arc::new(AtomicBool::new(false));
+            let cancel_for_job = cancel_flag.clone();
+            let (prog_tx, mut prog_rx) = tokio::sync::mpsc::unbounded_channel();
+
+            let _ = this.update(cx, |app, cx| {
+                if let Some(m) = &mut app.dump_modal {
+                    m.running = true;
+                    m.error = None;
+                    m.done = None;
+                    m.progress = None;
+                    m.cancel_flag = Some(cancel_flag);
+                }
+                cx.notify();
+            });
+
+            let path_for_job = path.clone();
+            let handle = rt.spawn(async move {
+                dump_database(
+                    driver,
+                    &schema,
+                    &options,
+                    &path_for_job,
+                    Some(cancel_for_job),
+                    move |prog| {
+                        let _ = prog_tx.send(prog);
+                    },
+                )
+                .await
+            });
+
+            while let Some(prog) = prog_rx.recv().await {
+                let _ = this.update(cx, |app, cx| {
+                    if let Some(m) = &mut app.dump_modal {
+                        m.progress = Some(prog);
+                    }
+                    cx.notify();
+                });
+            }
+
+            let res = handle.await;
+            let fname = path
+                .file_name()
+                .map(|f| f.to_string_lossy().to_string())
+                .unwrap_or_else(|| path.display().to_string());
+
+            let _ = this.update(cx, |app, cx| {
+                if let Some(m) = &mut app.dump_modal {
+                    m.running = false;
+                    m.cancel_flag = None;
+                    match res {
+                        Ok(Ok(stats)) => {
+                            app.toast = Some(format!("Dump exporté : {fname}"));
+                            m.done = Some((fname, stats));
+                        }
+                        Ok(Err(querydeck_core::CoreError::Cancelled)) => {
+                            m.error = Some("Dump annulé par l'utilisateur.".into());
+                        }
+                        Ok(Err(e)) => {
+                            m.error = Some(format!("Erreur dump : {e}"));
+                        }
+                        Err(e) => {
+                            m.error = Some(format!("Tâche interrompue : {e}"));
+                        }
+                    }
+                }
+                cx.notify();
             });
         })
         .detach();
@@ -2385,12 +2522,28 @@ impl QueryDeckGpui {
                             )
                             .when(self.driver.is_some(), |el| {
                                 el.child(
-                                    Button::new("btn-refresh-schema")
-                                        .small()
-                                        .label("↻")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.refresh_schema_and_databases(cx);
-                                        })),
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .when(self.schema.is_some(), |el| {
+                                            el.child(
+                                                Button::new("btn-dump-db")
+                                                    .small()
+                                                    .label("Dump")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.open_dump_modal(cx);
+                                                    })),
+                                            )
+                                        })
+                                        .child(
+                                            Button::new("btn-refresh-schema")
+                                                .small()
+                                                .label("↻")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.refresh_schema_and_databases(cx);
+                                                })),
+                                        ),
                                 )
                             }),
                     )
@@ -4022,6 +4175,54 @@ impl Render for QueryDeckGpui {
                         cx.notify();
                     },
                     |this, window, cx| this.submit_insert_row(window, cx),
+                )
+            }))
+            .children(self.dump_modal.as_ref().map(|modal| {
+                render_dump_modal(
+                    modal,
+                    cx,
+                    |this, cx| {
+                        if this.dump_modal.as_ref().map(|m| !m.running).unwrap_or(true) {
+                            this.dump_modal = None;
+                            cx.notify();
+                        }
+                    },
+                    |this, mode: DumpMode, cx| {
+                        if let Some(m) = &mut this.dump_modal {
+                            m.mode = mode;
+                            cx.notify();
+                        }
+                    },
+                    |this, cx| {
+                        if let Some(m) = &mut this.dump_modal {
+                            m.include_drop = !m.include_drop;
+                            cx.notify();
+                        }
+                    },
+                    |this, cx| {
+                        if let Some(m) = &mut this.dump_modal {
+                            m.select_all();
+                            cx.notify();
+                        }
+                    },
+                    |this, cx| {
+                        if let Some(m) = &mut this.dump_modal {
+                            m.select_none();
+                            cx.notify();
+                        }
+                    },
+                    |this, name, cx| {
+                        if let Some(m) = &mut this.dump_modal {
+                            m.toggle_table(&name);
+                            cx.notify();
+                        }
+                    },
+                    |this, cx| this.start_database_dump(cx),
+                    |this, _cx| {
+                        if let Some(m) = &this.dump_modal {
+                            m.request_cancel();
+                        }
+                    },
                 )
             }))
             .children(self.pending_dangerous_query.as_ref().map(|pending| {
